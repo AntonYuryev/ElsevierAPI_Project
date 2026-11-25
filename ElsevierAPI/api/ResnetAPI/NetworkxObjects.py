@@ -1495,14 +1495,15 @@ class PSRelation(PSObject):
     return relationID
 
 
-  def sent_keys(self)->set[tuple[str, str]]:
+  def sent_keys(self,key_len=30)->set[tuple[str, str]]:
     '''
     output:
       set of sentence keys for all sentences in all snippets in all references for self.
-      Sentence key: (doi_or_id, first key_len characters of the sentence in lowercase).
+      sentence key: (doi_or_id, first key_len characters of the sentence in lowercase).
+      key_len: number of characters to use from the beginning of the sentence for the key.
     '''
     sent_keys = set()
-    [sent_keys.update(ref.sent_keys()) for ref in self.refs()]
+    [sent_keys.update(ref.sent_keys(key_len=key_len)) for ref in self.refs()]
     return sent_keys
 
 
