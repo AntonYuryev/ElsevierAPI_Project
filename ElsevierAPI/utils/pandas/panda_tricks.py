@@ -40,9 +40,9 @@ class df(pd.DataFrame):
       self.conditional_frmt = dict() # {area:{conditional_format}}
       self.tab_format = dict() # font and color of the Excel tab with worksheet
       self.col2rank = dict() # {colname:rank(int)}, used for column ranking and sorting by SemanticSearch
-      self.Entities4df = dict() # holds {mapping_attribute_coulm_name:{PSObject} with CHILDS property for SemanticSearch.
+      self.Entities4df = dict() # holds {mapping_attribute_column_name:{PSObject} with CHILDS property for SemanticSearch.
       # Usually Entities4df can be linked to ['Name'] column by value
-      self.explodedEntities4df = dict() # holds {mapping_attribute_coulm_name:{PSObject} with CHILDS property for SemanticSearch and their ontology children.
+      self.explodedEntities4df = dict() # holds {mapping_attribute_column_name:{PSObject} with CHILDS property for SemanticSearch and their ontology children.
       self.header_format = {
                   'bold': True,
                   'text_wrap': True,
