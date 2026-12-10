@@ -228,6 +228,9 @@ class Indications4targets(SemanticSearch):
          
     partners = set(partners_graph._get_nodes()).difference(_4targets)
     max_partners_count = self.params.get('max_number_partners', 5)
+    print(f'Total partners found: {len(partners)}')
+    print(f'Partners: {", ".join(ResnetGraph.names(partners))}')
+    print(f'Partner class: {", ".join(partner_class)}')
     if len(partners) > max_partners_count:
       target2partner_rels = sorted(partners_graph._psrels(), key=lambda r: r.get_prop(REFCOUNT, if_missing_return=0), reverse=True)
       top_partners = set()
@@ -709,6 +712,8 @@ class Indications4targets(SemanticSearch):
 
     conflict_indications = self.__indications4antagonists__.intersection(self.__indications4agonists__)
     unique_indications = len(self.__indications4antagonists__)+len(self.__indications4agonists__)-len(conflict_indications)
+    print(f'Found so far {len(self.__indications4antagonists__)} indications for antagonist and {len(self.__indications4agonists__)} indications for agonist')
+    print(f'Total unique indications: {unique_indications}, Conflicting indications: {len(conflict_indications)}')
     if conflict_indications:
       print(f'Resolving {len(conflict_indications)} conflicting out of total {unique_indications} indications')
       unresolved_uids = set()
