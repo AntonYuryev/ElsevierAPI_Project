@@ -1,4 +1,6 @@
-import psycopg2,ast,re
+import psycopg2,ast,re,threading
+from psycopg2.pool import ThreadedConnectionPool
+from contextlib import contextmanager
 from psycopg2.sql import SQL,Identifier,Literal
 from psycopg2.extras import Json
 from collections import defaultdict
@@ -12,6 +14,7 @@ import numpy as np
 
 #  !!!!!!!!!!!!!!!!!RELATIONID != RELATION_ID !!!!!!!!!!!!!!!!
 SNIPPET_ID = 'unique_id'
+MAX_READ_CONNECTIONS = 8 # connections used in parallel by reference/scopus queries
 RELATION_ID = 'id'
 REFID2ATTR = {'doi':'DOI','pmid':'PMID','embase':'EMBASE','pii':'PII', 'pui':'PUI','nct_id':'NCT ID','title':TITLE}#,'clinvar_rcv_id':'Clinvar RCV ID'}
 #DB_SCHEMA = 'resnet18'
@@ -96,6 +99,18 @@ def _safe_ident(name:str)->str:
   return name
 
 
+class _RefJob:
+  '''One reference-retrieval future with the relation ids it was submitted for.
+  claimed: a thread has taken the job over to turn its rows into References; done is set when rel2refDict has them.'''
+  __slots__ = ('future','ids','claimed','done','error')
+  def __init__(self, future, ids:set):
+    self.future = future
+    self.ids = ids
+    self.claimed = False
+    self.done = threading.Event()
+    self.error = None
+
+
 class PostgreSQL:
   def __init__(self, APIconfig:dict={}):
     if not APIconfig:
@@ -104,6 +119,16 @@ class PostgreSQL:
     self.rel2refDict = dict() # {int(relid):[Reference]}
     self.executor = ThreadPoolExecutor(thread_name_prefix='postgres')
     self.futures = [] # futures of reference retrieval
+    # ids of relations whose references were already requested (by an earlier or still running future): they are
+    # not submitted again. rel2refDict is filled only when load_refs() drains the futures, so it cannot tell
+    # submit_refs() what is already on its way.
+    self.submitted_ids = set() # {int(relid)}
+    # Threads: self.futures and self.rel2refDict are shared by parallel ranking tasks -> every change is made under _refs_lock.
+    # Reference queries do not use self.db: each runs on its own connection from a small pool (read_conn)
+    self._refs_lock = threading.RLock()
+    self._pool_lock = threading.Lock()
+    self._pool = None
+    self._conn_slots = threading.BoundedSemaphore(MAX_READ_CONNECTIONS)
     
     try:
       self.conn_params = dict(
@@ -126,6 +151,30 @@ class PostgreSQL:
     if self.db:
       self.db.close()
       print('Postgres connection closed')
+
+
+  @contextmanager
+  def read_conn(self):
+    '''
+    A connection of its own for the calling thread (psycopg2 cursors of one connection run one after another, and a
+    rollback on a shared connection ends the transaction of every other thread). At most MAX_READ_CONNECTIONS are open;
+    further callers wait. The transaction is rolled back (read-only use) and the connection returned to the pool.
+    '''
+    if self.db is None or not hasattr(self,'conn_params'):
+      raise RuntimeError('No connection to Postgres')
+    with self._pool_lock:
+      if self._pool is None:
+        self._pool = ThreadedConnectionPool(1,MAX_READ_CONNECTIONS,**self.conn_params)
+    with self._conn_slots:
+      conn = self._pool.getconn()
+      try:
+        yield conn
+      finally:
+        try:
+          conn.rollback()
+        except Exception:
+          pass
+        self._pool.putconn(conn)
 
 
   def full_table_name(self,table:str):
@@ -228,24 +277,27 @@ class PostgreSQL:
   def get_refs(self,relations_id:set[str]):
     new_relids = set(map(int, relations_id))
     new_relids = new_relids.difference(self.rel2refDict)
+    if not new_relids:
+      return pd.DataFrame(columns=[SNIPPET_ID,'textref'])
     sql = f"SELECT * FROM {self.schema}.reference WHERE {self.schema}.reference.id = ANY(%s)"
 
-    with self.db.cursor() as cur:
-      for attempt in range(3):
-        try:
+    for attempt in range(3):
+      try:
+        with self.read_conn() as conn, conn.cursor() as cur:
           cur.execute(sql, (list(new_relids),))
           rows = cur.fetchall()
           colnames = [desc[0] for desc in cur.description]
-          rows = [list(r) for r in rows]
-          ref_pd = pd.DataFrame(rows,columns=colnames)
-          return ref_pd
-        except Exception as e:
-          print(f'Fetching references from Postgres with SQL {sql[:255]} has finished with error:')
-          print_error_info(e)
-          self.db.rollback()
-          sleep(2**attempt)
-      print(f'Failed to fetch references from Postgres after 3 attempts with SQL {sql[:255]}')
-      return pd.DataFrame()
+        rows = [list(r) for r in rows]
+        ref_pd = pd.DataFrame(rows,columns=colnames)
+        return ref_pd
+      except Exception as e:
+        print(f'Fetching references from Postgres with SQL {sql[:255]} has finished with error:')
+        print_error_info(e)
+        sleep(2**attempt)
+    print(f'Failed to fetch references from Postgres after 3 attempts with SQL {sql[:255]}')
+    with self._refs_lock:
+      self.submitted_ids.difference_update(new_relids) # allow a later retry
+    return pd.DataFrame()
     
     
 
@@ -257,10 +309,18 @@ class PostgreSQL:
       if len(relations_ids) > batch_size:
         print(f'Submitting reference retrieval for {len(relations_ids)} relations to Postgres executor in batches of {batch_size}')
       
-      relid_list = list(relations_ids)
+      with self._refs_lock:
+        # only the ids that no earlier future has requested yet
+        relid_list = [i for i in {int(r) for r in relations_ids} if i not in self.submitted_ids and i not in self.rel2refDict]
+        self.submitted_ids.update(relid_list)
+      skipped = len(relations_ids) - len(relid_list)
+      if skipped > 0:
+        print(f'Skipped {skipped} out of {len(relations_ids)} relations: references already requested')
       for i in range(0, len(relid_list), batch_size):
         batch = set(relid_list[i:i+batch_size])
-        self.futures.append(self.executor.submit(self.get_refs,batch))
+        future = self.executor.submit(self.get_refs,batch)
+        with self._refs_lock:
+          self.futures.append(_RefJob(future,batch))
 
 
   def scopus_data(self, refids:list[int]):
@@ -269,19 +329,18 @@ class PostgreSQL:
     '''
     refid_str = ','.join(str(int(i)) for i in refids) # ints only
     sql = f"SELECT * FROM {self.schema}.scopus_data WHERE {self.schema}.scopus_data.reference_id IN ({refid_str})"
-    with self.db.cursor() as cur:
-      try:
+    try:
+      with self.read_conn() as conn, conn.cursor() as cur:
         cur.execute(sql)
         rows = cur.fetchall()
         colnames = [desc[0] for desc in cur.description]
-      except Exception as e:
-        if e.pgcode == '42P01':
-          print('Postgres does not have Scopus data') #
-        else:
-          print(f'Fetching Scopus data from Postgres with SQL {sql[:255]} has finished with error:')
-          print(e)
-        self.db.rollback()
-        return pd.DataFrame()
+    except Exception as e:
+      if getattr(e,'pgcode',None) == '42P01':
+        print('Postgres does not have Scopus data') #
+      else:
+        print(f'Fetching Scopus data from Postgres with SQL {sql[:255]} has finished with error:')
+        print(e)
+      return pd.DataFrame()
       
     rows = [list(r) for r in rows]
     scopus_pd = pd.DataFrame(rows,columns=colnames)
@@ -299,69 +358,101 @@ class PostgreSQL:
     '''
     relid2refs = defaultdict(list)
     ref_idtypes = list(REFID2ATTR.keys())
-    for refpd_idx in ref_pd.index:
-      relid = ref_pd.at[refpd_idx,RELATION_ID]
-      textref = ref_pd.at[refpd_idx,'textref']
-      ref = dict()     
+    # plain dict rows instead of ref_pd.at[row,col] lookups (the latter is several times slower)
+    # and one dictionary of the Scopus rows instead of scopus_pd.loc[[id]] for every reference
+    scopus_rows = {}
+    if not scopus_pd.empty:
+      scopus_rows = scopus_pd[~scopus_pd.index.duplicated(keep='first')].to_dict('index') # in case of duplicates take the first one
+    for row in ref_pd.to_dict('records'):
+      relid = row[RELATION_ID]
+      textref = row['textref']
+      ref = dict()
       for idtype_idx, idtype in enumerate(ref_idtypes):
-        refid = ref_pd.at[refpd_idx,idtype]
+        refid = row[idtype]
         if not pd.isna(refid):
           ref = Reference(REFID2ATTR[idtype],refid)
           for idt in ref_idtypes[idtype_idx+1:]:
-            id = ref_pd.at[refpd_idx,idt]
+            id = row[idt]
             if not pd.isna(id):
               ref.Identifiers[REFID2ATTR[idt]] = id
           break
 
       if isinstance(ref,Reference):
         for col, attr in SENTENCE_PROPS.items():
-          attr_val = ref_pd.at[refpd_idx,col]
+          attr_val = row[col]
           if not pd.isna(attr_val):
             ref.add_sentence_prop(textref,attr,attr_val)
 
         for col, attr in COLUMN2ATTR.items():
-          attr_val = ref_pd.at[refpd_idx,col]
+          attr_val = row[col]
           if not pd.isna(attr_val):
             if attr in [PUBYEAR]:
               attr_val = int(attr_val)
             ref[attr] = [attr_val]
 
-        snippet_id = int(ref_pd.at[refpd_idx,SNIPPET_ID])
-        if snippet_id in scopus_pd.index:
-        #  if snippet_id == -4265759418113288334:
-        #    print()
-          ref_scopus_data = scopus_pd.loc[[snippet_id]].iloc[0].to_dict() # in case of duplicates in scopus_pd, take the first one
+        ref_scopus_data = scopus_rows.get(int(row[SNIPPET_ID]))
+        if ref_scopus_data is not None:
           ref.update({SCOPUS_DATA[k]:[v] for k,v in ref_scopus_data.items() if k in SCOPUS_DATA})
-        else:
-          refid = ref.doi_or_id()
-          if not refid.startswith('NCT') and not scopus_pd.empty:
-            print(f'Reference {refid} has no Scopus data')
-      
+
         ref.toAuthors()
         relid2refs[int(relid)].append(ref)
 
     return dict(relid2refs)
 
 
-  def load_refs(self):
+  def load_refs(self, relation_ids=None):
     """
     load self.rel2refDict
+    input:
+      relation_ids: ids of the relations the caller needs. Only the retrieval jobs that contain some of them are
+        processed (other parallel ranking tasks do their own); None = process all pending jobs
     output:
-      self.rel2refDict = {embio_relation_id:[Reference]}
+      {embio_relation_id:[Reference]} - a copy, for the requested relations only when relation_ids is given
     """
-    if self.futures:
-      processed_futures = []
-      print(f'Got {len(self.futures)} Postgres futures to process')
-      for get_refs_future in as_completed(self.futures):
-        ref_pd = get_refs_future.result()
-        processed_futures.append(get_refs_future)
+    wanted_ids = None if relation_ids is None else {int(i) for i in relation_ids}
+    # claim the jobs this call needs; the rows -> References conversion runs OUTSIDE the lock, so tasks that need
+    # different jobs convert them at the same time and only wait for a job another task is already converting
+    with self._refs_lock:
+      wanted = [j for j in self.futures if not j.done.is_set() and (wanted_ids is None or not j.ids.isdisjoint(wanted_ids))]
+      mine = []
+      for j in wanted:
+        if not j.claimed:
+          j.claimed = True
+          mine.append(j)
+    first_error = None
+    if mine:
+      print(f'Got {len(mine)} Postgres futures to process')
+    by_future = {j.future:j for j in mine}
+    for fut in as_completed(list(by_future)):
+      job = by_future[fut]
+      try:
+        ref_pd = fut.result()
         scopus_pd = self.scopus_data(set(ref_pd[SNIPPET_ID].to_list()))
-        self.rel2refDict.update(self.__rows2refs(ref_pd,scopus_pd))
+        refs = self.__rows2refs(ref_pd,scopus_pd)
+        with self._refs_lock:
+          self.rel2refDict.update(refs)
+      except BaseException as e:
+        job.error = e
+        if first_error is None: first_error = e
+      finally:
+        job.done.set()
+    for j in wanted:
+      if j not in mine:
+        j.done.wait()
+        if j.error is not None and first_error is None: first_error = j.error
+    with self._refs_lock:
+      self.futures = [j for j in self.futures if not j.done.is_set()]
+      if mine:
+        print(f'Cached references for {len(self.rel2refDict)} relations from Postgres')
+      if first_error is not None:
+        raise first_error
+      # A COPY: the callers (NetworkxObjects.PSRelation.refs) pop what they use from the dictionary they get.
+      # With submitted_ids a relation is requested from Postgres only once, so the pops must not empty self.rel2refDict,
+      # otherwise a second graph with the same relation would find no references.
+      if wanted_ids is None:
+        return {k:list(v) for k,v in self.rel2refDict.items()}
+      return {k:list(self.rel2refDict[k]) for k in wanted_ids if k in self.rel2refDict}
 
-      self.futures = [f for f in  self.futures if f not in processed_futures]
-      print(f'Cached references for {len(self.rel2refDict)} relations from Postgres')
-    return self.rel2refDict
-  
 
   def add_refs(self,to_rels:set[PSRelation]):
     '''
@@ -370,12 +461,13 @@ class PostgreSQL:
     output:
       to_rels with added references
     '''
-    self.load_refs()
+    self.load_refs(unpack([rel[RELATIONID] for rel in to_rels]))
     add_counter = 0
     for rel in to_rels:
       for relid in rel[RELATIONID]:
         irelid = int(relid)
         if irelid in self.rel2refDict:
+          self.submitted_ids.discard(irelid) # references were consumed: a later request must fetch them again
           new_refs = self.rel2refDict.pop(irelid) # use pop here to keep memory use down, assuming that each relation has around 10 refs, this should free up memory after processing 100 relations
           [rel.references.append(ref) for ref in new_refs if ref not in rel.references]
           add_counter += 1
