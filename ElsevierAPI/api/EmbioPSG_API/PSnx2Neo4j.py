@@ -221,7 +221,7 @@ class neo4j_nx(GraphDatabase):
       reldict[OBJECT_TYPE] = [triple[1].type]
       if add_reldbid:
         reldict[DBID] = [triple[1].element_id]
-      is_directional = reldict[OBJECT_TYPE][0] not in nondirectional_reltype
+      is_directional = reldict[OBJECT_TYPE][0].upper() not in nondirectional_reltype   # nondirectional_reltype is upper case
       rel_obj = PSRelation.make_rel(regulator,target,reldict,[],is_directional)
       return rel_obj
   
@@ -541,7 +541,7 @@ class neo4j_nx(GraphDatabase):
     r1 = quintuple['r1']
     reldict = {k:[v] for k,v in r1._properties.items() if v not in ['_','']}
     reldict[OBJECT_TYPE] = [r1.type]
-    is_directional = reldict[OBJECT_TYPE][0] not in nondirectional_reltype
+    is_directional = reldict[OBJECT_TYPE][0].upper() not in nondirectional_reltype
 
     if n1 == r1.start_node:
       r1obj = PSRelation.make_rel(node1,common_node,reldict,[],is_directional)
@@ -551,7 +551,7 @@ class neo4j_nx(GraphDatabase):
     r2 = quintuple['r2']
     reldict = {k:[v] for k,v in r2._properties.items() if v not in ['_','']}
     reldict[OBJECT_TYPE] = [r2.type]
-    is_directional = reldict[OBJECT_TYPE][0] not in nondirectional_reltype
+    is_directional = reldict[OBJECT_TYPE][0].upper() not in nondirectional_reltype
     if n2 == r2.start_node:
       r2obj = PSRelation.make_rel(node2,common_node,reldict,[],is_directional)  
     else:
@@ -1012,7 +1012,6 @@ class neo4j_nx(GraphDatabase):
     if not source or not rels:
       return 0
     ids_by_type = defaultdict(set)
-    print(f"Adding source '{source}' to {len(rels)} relations...")
     for rel in rels:
       # RelationID must go to Cypher as an INTEGER (int64), as it is stored in Neo4j; a string would never match
       ids_by_type[rel.objtype()].add(int(rel.neo4j_relationID()))
