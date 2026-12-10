@@ -17,8 +17,6 @@ from .NetworkxObjects import PSObject,PSRelation,len, DIRECT, INDIRECT, DBID,EFF
 from .NetworkxObjects import REGULATORS,TARGETS,CHILDS,REFCOUNT,STATE,PHYSICAL_INTERACTIONS,OBJECT_TYPE, ALL_REL_PROPS
 from .references import Reference, pubmed_hyperlink, make_hyperlink
 from .references import PUBYEAR,TITLE,REFERENCE_PROPS,JOURNAL,INT_PROPS,PS_CITATION_INDEX,SENTENCE_PROPS,SENTENCE,AUTHORS,PS_REFERENCE_PROPS
-# RefStats / IDENTIFIER_COLUMN are imported inside bibliography() (their only user),
-# so importing this module does not require RefStats.py
 from ...utils.utils import execution_time, execution_time2,list2str,unpack,normalize,dir2flist
 from ..EmbioPSG_API.postgres import PostgreSQL
 
@@ -41,6 +39,10 @@ CLINVAR_PMIDS = [['10447503'],['10592272'],['10612825'],['11125122'],['26619011'
                       ['26467025'],['24728327']]
 
 PS_REFERENCE_PROPS_SET = set(PS_REFERENCE_PROPS)
+
+import threading as _threading
+_REFS_LOCK = _threading.RLock() # see ResnetGraph.load_references
+
 
 class ResnetGraph (nx.MultiDiGraph):
   pass
@@ -661,17 +663,21 @@ class ResnetGraph (nx.MultiDiGraph):
       weight_prop, val2weight = next(iter(relpval2weight.items()))
 
     graph_references = set()
-    relid2refs = postgres.load_refs() if postgres else {}
-    if val2weight:
-      for _, _, rel in self.edges.data('relation'):
-        graph_references.update(rel.refs(relid2refs=relid2refs))
-        rel.set_weight2ref(weight_prop, val2weight, weight_name)
-    else:
-      # chain.from_iterable lazily flattens the results without building a list.
-      # set.update consumes this iterator at C-speed instead of Python speed in "for" loop.
-      graph_references.update(chain.from_iterable(rel.refs(relid2refs=relid2refs) 
-                                    for _, _, rel in self.edges.data('relation'))
-                              )
+    # only the references of THIS graph's relations: parallel ranking tasks do not wait for each other's jobs
+    relid2refs = postgres.load_refs(unpack([n[RELATIONID] for n in self._psrels()])) if postgres else {}
+    # rel.refs() adds references to the relation objects, which parallel ranking tasks may share through the
+    # SemanticSearch.Graph cache: one thread at a time (pure Python work, threads cannot run it faster anyway)
+    with _REFS_LOCK:
+      if val2weight:
+        for _, _, rel in self.edges.data('relation'):
+          graph_references.update(rel.refs(relid2refs=relid2refs))
+          rel.set_weight2ref(weight_prop, val2weight, weight_name)
+      else:
+        # chain.from_iterable lazily flattens the results without building a list.
+        # set.update consumes this iterator at C-speed instead of Python speed in "for" loop.
+        graph_references.update(chain.from_iterable(rel.refs(relid2refs=relid2refs) 
+                                      for _, _, rel in self.edges.data('relation'))
+                                )
     return graph_references
 
   '''
@@ -801,19 +807,27 @@ class ResnetGraph (nx.MultiDiGraph):
       df['Resnet Citation index','Citation','Identifier type','Document identifier: PMID or DOI']\n
       where values of 'Document identifier: PMID or DOI' column are hyperlinked to respective sources
       '''
-      from .RefStats import RefStats,IDENTIFIER_COLUMN
       sub_graph = self
       if for_rel_types:
           sub_graph = sub_graph.subgraph_by_relprops(for_rel_types)
       if with_effect:
           sub_graph = sub_graph.subgraph_by_relprops(with_effect,['Effect'])
       
-      references, _ = sub_graph.citation_index() # annotates
-      ref_df = RefStats.external_counter2pd(set(references.values()),stat_prop=PS_CITATION_INDEX)
+      references, _ = sub_graph.citation_index() # annotates, most cited first
+      clinvar_hyperlinks = set(map(pubmed_hyperlink,CLINVAR_PMIDS))
+      rows = []
+      for ref in references.values():
+          id_type, ref_id = ref.get_doc_id()
+          hyperlink = ref.to_list(id_types=[id_type],with_hyperlinks=True)[0]
+          if hyperlink in clinvar_hyperlinks:
+              continue
+          authors = ref.biblioprop2str(AUTHORS).split(';')
+          authors_str = '; '.join(authors[:3]) + (' et al.' if len(authors) > 3 else '')
+          year = ref.biblioprop2str(PUBYEAR)
+          citation = '. '.join(x for x in [authors_str.strip(),ref.biblioprop2str(TITLE),ref.biblioprop2str(JOURNAL),year] if x)
+          rows.append([int(ref[PS_CITATION_INDEX][0]),citation,id_type,hyperlink])
+      ref_df = df.from_rows(rows,columns=[PS_CITATION_INDEX,'Citation','Identifier type','Document identifier: PMID or DOI'])
       ref_df._name_ = df_name
-
-      clinvar_hyperlinks = list(map(pubmed_hyperlink,CLINVAR_PMIDS))
-      ref_df = ref_df.remove_rows_by(clinvar_hyperlinks,IDENTIFIER_COLUMN)
       return ref_df
 
 
@@ -945,7 +959,8 @@ class ResnetGraph (nx.MultiDiGraph):
     
     if remove_duplicate_sentences:
       def sentences_key(row):
-        return row['Concept']+'_'+row['Entity']+'_'+row[SENTENCE][0:30]+row['RelType']+' '+row[EFFECT]
+        doc_id = row['PMID'] if row['PMID'] else row['DOI']
+        return row['Concept']+'_'+row['Entity']+'_'+row[SENTENCE][0:30]+row['RelType']+' '+row[EFFECT]+' '+doc_id
 
       before_count = len(snippet_df)
       snippet_df['sentence_key'] = snippet_df.apply(sentences_key, axis=1)
