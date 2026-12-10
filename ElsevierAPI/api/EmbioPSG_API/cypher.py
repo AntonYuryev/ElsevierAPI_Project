@@ -89,16 +89,32 @@ class Cypher:
   
   def match_node_by_names(names:list[str],objtype='',letter='a',with_connectivity=False):
     '''
-     searches both Name and Alias properties for the names in the list
+     searches Name first, falling back to Alias for names without a Name match
     '''
-    node = letter + ':' + objtype if objtype else letter
+    name_node = 'name_match:' + objtype if objtype else 'name_match'
+    alias_node = 'alias_match:' + objtype if objtype else 'alias_match'
     cypher = '\n'.join([
       "WITH $batch AS rows",
       'CALL (rows) {',
       "UNWIND rows AS row",
-      f"MATCH ({node})",
-      f"WHERE toLower({letter}.Name) = toLower(row) OR toLower(row) IN [x IN {letter}.Alias | toLower(x)]",
-      f"RETURN {letter}",
+      "CALL (row) {",
+      f"OPTIONAL MATCH ({name_node})",
+      "WHERE toLower(name_match.Name) = toLower(row)",
+      "RETURN collect(name_match) AS name_matches",
+      "}",
+      "CALL (row, name_matches) {",
+      "WITH name_matches",
+      "WHERE size(name_matches) > 0",
+      "UNWIND name_matches AS matched_node",
+      "RETURN matched_node",
+      "UNION ALL",
+      "WITH row, name_matches",
+      "WHERE size(name_matches) = 0",
+      f"MATCH ({alias_node})",
+      "WHERE toLower(row) IN [x IN alias_match.Alias | toLower(x)]",
+      "RETURN alias_match AS matched_node",
+      "}",
+      f"RETURN matched_node AS {letter}",
       '} IN TRANSACTIONS OF 10000 ROWS',
       f"RETURN {letter}"
     ])
@@ -237,11 +253,11 @@ class Cypher:
     else:
       cypher += f"OPTIONAL MATCH (child)-[:is_a*]->(p)\n"
 
-    cypher += f"WITH p, collect(DISTINCT child) AS all_children"
+    cypher += "WITH p, collect(DISTINCT child) AS all_children\n"
     if max_childs:
       cypher += '\n'.join([
               "WITH size(all_children) AS count, all_children",
-              f"RETURN count, CASE WHEN count > 0 AND count <= {int(max_childs)} THEN all_children ELSE null, END AS childs"
+              f"RETURN count, CASE WHEN count > 0 AND count <= {int(max_childs)} THEN all_children ELSE null END AS childs"
       ])
     else:
       cypher += "\nRETURN size(all_children) AS count, all_children AS childs"
