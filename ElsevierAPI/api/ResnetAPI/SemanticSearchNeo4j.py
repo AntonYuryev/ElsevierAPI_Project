@@ -825,7 +825,7 @@ class SemanticSearch ():
     incidence_df,empty_cols = self.__adjust4concept_incidence(self.raw_data[raw_df_named])
     col2rank = {k:v for k,v in incidence_df.col2rank.items() if k not in empty_cols}
     rankedf4report,normdf4raw = self._normalize(incidence_df,col2rank,entity_column,
-                                                drop_empty_columns,nozero_rank,add_pvalue)
+                                          drop_empty_columns,nozero_rank,add_pvalue)
     rankedf4report._name_ = to_df_named
     self.add2report(rankedf4report)
     return rankedf4report,normdf4raw
@@ -866,13 +866,12 @@ class SemanticSearch ():
 
     pvals_columns = []
     if add_pvalue:
-      rank_pval = RANK+' empirpvalue'
+      rank_pval = 'pvalue'
       normdf4raw[rank_pval] = df.calculate_pvalues(normdf4raw[RANK])
-      rank_expopval = RANK + ' expopvalue'
-      normdf4raw[rank_expopval] = df.calculate_expo_pvalues(normdf4raw[RANK])
-      normdf4raw = normdf4raw.sortrows(by=[RANK,rank_pval,entity_column], ascending=[False, True,True])
-      pvals_columns = [rank_pval,rank_expopval]
-
+      #rank_expopval = RANK + ' expopvalue'
+      #normdf4raw[rank_expopval] = df.calculate_expo_pvalues(normdf4raw[RANK])
+      #normdf4raw = normdf4raw.sortrows(by=[RANK,rank_pval,entity_column], ascending=[False, True,True])
+      pvals_columns = [rank_pval]
 
     rename_cols = dict()
     header4rankedf = [entity_column]
