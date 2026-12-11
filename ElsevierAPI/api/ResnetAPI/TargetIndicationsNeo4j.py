@@ -1360,13 +1360,15 @@ class Indications4targets(SemanticSearch):
     if not df4ind.empty:
       count_df = self.make_count_df(df4ind,ws4ind)
       self.add2raw(count_df)
-      self.normalize(ws4ind,ws4ind,drop_empty_columns=empty_cols2drop,add_pvalue=False)
+      add_pvalue = True if len(count_df) > 100 else False
+      self.normalize(ws4ind,ws4ind,drop_empty_columns=empty_cols2drop,add_pvalue=add_pvalue)
       self.report_pandas[ws4ind].tab_format['tab_color'] = 'blue'
 
     if not df4tox.empty:
       count_df = self.make_count_df(df4tox,ws4tox)
       self.add2raw(count_df)
-      self.normalize(ws4tox,ws4tox,drop_empty_columns=empty_cols2drop,add_pvalue=False)
+      add_pvalue = True if len(count_df) > 100 else False
+      self.normalize(ws4tox,ws4tox,drop_empty_columns=empty_cols2drop,add_pvalue=add_pvalue)
       self.report_pandas[ws4tox].tab_format['tab_color'] = 'red'
     return
 
@@ -1616,7 +1618,7 @@ class Indications4targets(SemanticSearch):
 
   def __target_concepts(self):
     '''
-    Returns a list of all target concepts: targets, their GVs and partners.
+      Returns list of all target concepts: targets, their GVs and partners.
     '''
     return list(self.__targets__) + list(self.__GVs__)+list(self.__partners__)
 
