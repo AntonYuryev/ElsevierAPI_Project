@@ -320,6 +320,7 @@ class Indications4targets(SemanticSearch):
       self.__partners__,t2pG = self.params2partners(partner_params,_4targets)
     except KeyError:
         self.__partners__,t2pG = self.find_partners(_4targets)
+    self._partnersG = t2pG if isinstance(t2pG,ResnetGraph) else ResnetGraph() # target-partner relations: part of the support graph
     return t2pG
 
 
@@ -1736,6 +1737,9 @@ class Indications4targets(SemanticSearch):
       TOTAL_REFCOUNT - Total number of references associated with the relevant target concepts for each indication.
     '''
     df_of_ws = self.support_df_names()
+    partnersG = getattr(self,'_partnersG',None)
+    if partnersG: # relations come from Neo4j: attach their references (queued in Postgres)
+      partnersG.load_references(postgres=self.postgres())
     for ws in self.ws_names():
       if ws in self.report_pandas.keys():
         self.report_pandas[ws],_t2iG = self.add_target_column(self.report_pandas[ws])
@@ -1743,6 +1747,8 @@ class Indications4targets(SemanticSearch):
         support_graph = self._support_graph(self.support.get(df_of_ws[ws],{})) if hasattr(self,'support') else None
         if support_graph:
           _t2iG = _t2iG.compose(support_graph)
+        if partnersG:
+          _t2iG = _t2iG.compose(partnersG)
         if _t2iG:
           snippets_ws = ws[0:22]+'_snippets'
           snippets_df = self.snippets4df(self.report_pandas[ws],_t2iG,snippets_ws)
