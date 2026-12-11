@@ -347,7 +347,7 @@ class neo4j_nx(GraphDatabase):
       dir: '', 'upstream', 'downstream'
       with_references: whether to fetch references for the relations
     '''
-    cypher,param = Cypher.expand(seedProps,propType,_2targettypes,by_relProps,dir)        
+    cypher,param = Cypher.expand(seedProps,propType,_2targettypes,by_relProps,dir)    
     param['with_references'] = with_references
     request_name = f'Neighborhood of {len(seedProps)} seeds with {_2targettypes}'
     return self.fetch_graph(cypher,param,request_name=request_name)
