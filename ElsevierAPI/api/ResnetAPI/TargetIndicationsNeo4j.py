@@ -523,20 +523,28 @@ class Indications4targets(SemanticSearch):
 
 
   def _indications4partners(self,targets:list[PSObject],partners:list[PSObject],effect_on_indications:str)->list[PSObject]:
+    '''
+    input:
+        targets: list of target PSObjects - used only to get names for messaging
+        partners: list of partner PSObjects
+        effect_on_indications: str, either 'positive' or 'negative'
+    output:
+        list of partner indications as PSObjects
+    '''
     t_n = ','.join(ResnetGraph.names(targets))
     p_c = ','.join(ResnetGraph.classes(partners))
     my_relprops = self.relProps
 
-    PartnerIndicationNetwork4anatagonists = self.neo4j.neighborhood(partners,self.params['indication_types'],
+    PartnerIndicationNetwork = self.neo4j.neighborhood(partners,self.params['indication_types'],
                   {OBJECT_TYPE: ['Regulation','QuantitativeChange'], EFFECT:[effect_on_indications]})
 
-    if isinstance(PartnerIndicationNetwork4anatagonists,ResnetGraph) and PartnerIndicationNetwork4anatagonists:
-      self._indication_relsG = self._indication_relsG.compose(PartnerIndicationNetwork4anatagonists)
-    indications = PartnerIndicationNetwork4anatagonists.psobjs_with(only_with_values=self.params['indication_types'])
-    print(f'Found {len(indications)} indications for {len(partners)} {t_n} {p_c}')
+    if isinstance(PartnerIndicationNetwork,ResnetGraph) and PartnerIndicationNetwork:
+      self._indication_relsG = self._indication_relsG.compose(PartnerIndicationNetwork)
+    partners_indications = PartnerIndicationNetwork.psobjs_with(only_with_values=self.params['indication_types'])
+    print(f'Found {len(partners_indications)} indications for {len(partners)} {t_n} {p_c}')
 
     self.relProps = my_relprops
-    return indications
+    return partners_indications
 
 
   def __indications4partners(self):
@@ -547,12 +555,7 @@ class Indications4targets(SemanticSearch):
       """
       t_n = self.target_names_str()
       exist_indication_count = len(self._my_indications())
-  #    moa = self.params['mode_of_action']
-  #     if moa in [ANTAGONIST,ANY_MOA]:
-  #         effect_on_indications = 'positive'
-      self.__indications4agonists__.update(self._indications4partners(self.__targets__,self.__partners__,'positive'))
-  #     if moa in [AGONIST,ANY_MOA]:
-  #         effect_on_indications = 'negative'
+      self.__indications4antagonists__.update(self._indications4partners(self.__targets__,self.__partners__,'positive'))
       self.__indications4agonists__.update(self._indications4partners(self.__targets__,self.__partners__,'negative'))
 
       new_indication_count = len(self._my_indications()) - exist_indication_count
@@ -1556,6 +1559,18 @@ class Indications4targets(SemanticSearch):
     return export
 
 
+  def _keep_indication_relations(self):
+    '''
+    puts the relations found by the indication search (targets, partners, biomarkers, GVs -> indications)
+    into self.Graph, so that snippets4df and add_graph_bibliography see them even if link2concept does not re-fetch them
+    '''
+    self._add2graph(self._indication_relsG)
+    gv_g = getattr(self,'GVs2DiseaseGraph',None)
+    if isinstance(gv_g,ResnetGraph) and gv_g:
+      self._add2graph(gv_g)
+    self._indication_relsG = ResnetGraph() # now held by self.Graph; conflicts are already resolved
+
+
   def add_graph_bibliography(self,suffix=''):
     """
     adds:
@@ -1564,6 +1579,10 @@ class Indications4targets(SemanticSearch):
     focus_concepts = self.input_concepts()
     antagonistsG = self.Graph.get_subgraph(focus_concepts,self.__indications4antagonists__)
     agonistsG = self.Graph.get_subgraph(focus_concepts,self.__indications4agonists__)
+    # relations from the indication search come from Neo4j with references still queued in Postgres
+    pg = self.postgres()
+    antagonistsG.load_references(postgres=pg)
+    agonistsG.load_references(postgres=pg)
     ws_ind, ws_tox = self.ws_names()
     ind_refs = f'EBKGrefs4{ws_ind[:22]}'
     tox_refs = f'EBKGrefs4{ws_tox[:22]}'
@@ -1738,6 +1757,7 @@ class Indications4targets(SemanticSearch):
       self.modulators_effects()
       #self.get_pathway_components(self.activated_targets|self.inhibited_targets,self.activated_partners|self.inhibited_partners)
     self.resolve_conflict_indications()
+    self._keep_indication_relations()
     
     if self.init_semantic_search():
       ex = ThreadPoolExecutor(thread_name_prefix='ETMother')
