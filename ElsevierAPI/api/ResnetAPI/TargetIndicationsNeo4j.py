@@ -209,7 +209,8 @@ class Indications4targets(SemanticSearch):
         else: return [], []
 
     partners_graph = ResnetGraph()
-    partner_class = []
+    partner_classes = set()
+    partners = set()
     def _add_graph(g):
       # ResnetGraph.compose() returns a NEW graph: its result must be kept (it was discarded before, so no partner was ever found)
       nonlocal partners_graph
@@ -218,19 +219,28 @@ class Indications4targets(SemanticSearch):
 
     for target_class in allowed_target_clases:
       if [o for o in _4targets if o.get_prop('Class') == target_class]:
-        partner_types, partner_class  = matching_partner_class(target_class)
-        _add_graph(self.neo4j.neighborhood(_4targets,partner_types,
-                          {OBJECT_TYPE:['DirectRegulation'],EFFECT:['positive'],'Class':partner_class}))
-          
-        if 'Ligand' in partner_class: # include secreted ligands as partners
-          _add_graph(self.neo4j.neighborhood(_4targets,partner_types,
-              {OBJECT_TYPE:['DirectRegulation'],EFFECT:['positive'],'Cell Localization':['Secreted']}))
+        partner_types, _partner_classes_  = matching_partner_class(target_class)
+        partner_classes.update(_partner_classes_)
+        neighborsG = self.neo4j.neighborhood(_4targets,partner_types,
+                      {OBJECT_TYPE:['DirectRegulation'],EFFECT:['positive']})
+        # cypher returns all neighbors. Ned to filter by partnet class
+        _add_graph(neighborsG)
+        _partners_ = {n for n in neighborsG._get_nodes() if n.get_prop('Class') in _partner_classes_}
+        partners.update(_partners_)
+
+        if 'Ligand' in _partner_classes_: # include secreted ligands as partners
+          neighborsG = self.neo4j.neighborhood(_4targets,partner_types,
+              {OBJECT_TYPE:['DirectRegulation'],EFFECT:['positive']})
+          _add_graph(neighborsG)
+          _partners_ = {n for n in neighborsG._get_nodes() if n.get_prop('Cell Localization') in ['Secreted']}
+          partners.update(_partners_)
          
-    partners = set(partners_graph._get_nodes()).difference(_4targets)
+    partners = partners.difference(_4targets)
+    print(f'Found partners: {", ".join(ResnetGraph.names(partners))}')
+    print(f'Partner classes: {", ".join(partner_classes)}')
+
+    partners_graph = partners_graph.neighborhood(partners)
     max_partners_count = self.params.get('max_number_partners', 5)
-    print(f'Total partners found: {len(partners)}')
-    print(f'Partners: {", ".join(ResnetGraph.names(partners))}')
-    print(f'Partner class: {", ".join(partner_class)}')
     if len(partners) > max_partners_count:
       target2partner_rels = sorted(partners_graph._psrels(), key=lambda r: r.get_prop(REFCOUNT, if_missing_return=0), reverse=True)
       top_partners = set()
@@ -245,7 +255,7 @@ class Indications4targets(SemanticSearch):
       partners = top_partners
       partners_graph = ResnetGraph.from_rels(rels4t2p)
       partners_names = ','.join(ResnetGraph.names(partners))
-      print(f'Selected top {max_partners_count}: {partners_names} {partner_class}s as partners for {t_n}')
+      print(f'Selected top {max_partners_count}: {partners_names} {", ".join(partner_classes)}s as partners for {t_n}')
   
     return partners, partners_graph
   
@@ -714,20 +724,23 @@ class Indications4targets(SemanticSearch):
     unique_indications = len(self.__indications4antagonists__)+len(self.__indications4agonists__)-len(conflict_indications)
     print(f'Found so far {len(self.__indications4antagonists__)} indications for antagonist and {len(self.__indications4agonists__)} indications for agonist')
     print(f'Total unique indications: {unique_indications}, Conflicting indications: {len(conflict_indications)}')
+    number_of_conflicts = len(conflict_indications)
     if conflict_indications:
-      print(f'Resolving {len(conflict_indications)} conflicting out of total {unique_indications} indications')
+      print(f'Resolving {number_of_conflicts} conflicting out of total {unique_indications} indications')
       unresolved_uids = set()
       target_uids = ResnetGraph.uids(self.__targets__)
       partner_uids = ResnetGraph.uids(self.__partners__)
       for conflict in conflict_indications:
-          # a relation can point either way (e.g. QuantitativeChange of the disease marker): any_direction
-          target_rels = list(self._indication_relsG.find_relations(target_uids,[conflict.uid()],any_direction=True))
-          if not __resolve(conflict,target_rels,'Regulation'):
-              if not __resolve(conflict,target_rels,'QuantitativeChange'):
-                  partner_rels = list(self._indication_relsG.find_relations(partner_uids,[conflict.uid()],any_direction=True))
-                  if not __resolve(conflict,partner_rels,'Regulation'):
-                      if not __resolve(conflict,partner_rels,'QuantitativeChange'):
-                          unresolved_uids.add(conflict.uid())
+        # a relation can point either way (e.g. QuantitativeChange of the disease marker): any_direction
+        target_rels = list(self._indication_relsG.find_relations(target_uids,[conflict.uid()],any_direction=True))
+        if not __resolve(conflict,target_rels,'Regulation'):
+          if not __resolve(conflict,target_rels,'QuantitativeChange'):
+            partner_rels = list(self._indication_relsG.find_relations(partner_uids,[conflict.uid()],any_direction=True))
+            if not __resolve(conflict,partner_rels,'Regulation'):
+              if not __resolve(conflict,partner_rels,'QuantitativeChange'):
+                unresolved_uids.add(conflict.uid())
+      
+      print(f'Resolved {number_of_conflicts - len(unresolved_uids)} out of {number_of_conflicts} conflicts')
       if unresolved_uids:
         print(f'{len(unresolved_uids)} indications cannot be resolved.\nThey will appear in both worksheets for agonists and antagonist:')
         # the indication objects themselves carry the names; self.Graph may not contain these nodes at all
@@ -735,7 +748,7 @@ class Indications4targets(SemanticSearch):
         for conflict in sorted(conflict_indications, key=lambda o: o.name()):
           if conflict.uid() in unresolved_uids and conflict.name():
             print(conflict.name())
-          
+
     if 'include_indications4ontology_groups' in self.params:
       if not hasattr(self,'mustbe_indications'):
         ontology_group_names = self.params['include_indications4ontology_groups']
@@ -785,7 +798,7 @@ class Indications4targets(SemanticSearch):
       len_before = len(self.__indications4agonists__)
       self.__indications4agonists__ = self.__indications4agonists__.difference(self.mustnotbe)
       print(f'Deleted {len_before-len(self.__indications4agonists__)} indications belonging to {ontology_group_names}')
-      
+    return
 
   def find_indications(self):
     '''
