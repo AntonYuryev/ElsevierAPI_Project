@@ -1,0 +1,4 @@
+CREATE FULLTEXT INDEX alias_ft IF NOT EXISTS
+FOR(n:CellObject|CellProcess|CellType|ClinicalParameter|Complex|Disease|FunctionalClass|GeneticVariant|MedicalProcedure|Organ|Organism|Pathogen|Protein|SmallMol|Tissue|Treatment|Virus)
+ON EACH [n.Alias, n.Name]
+OPTIONS {indexConfig: {`fulltext.analyzer`: 'simple'}};
