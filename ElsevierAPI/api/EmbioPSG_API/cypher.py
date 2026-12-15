@@ -89,7 +89,8 @@ class Cypher:
   
   def match_node_by_names(names:list[str],objtype='',letter='a',with_connectivity=False):
     '''
-     searches Name first, falling back to Alias for names without a Name match
+     Returns the input name and matched node, searching Name first and falling back
+     to Alias for names without a Name match.
     '''
     name_node = 'name_match:' + objtype if objtype else 'name_match'
     alias_node = 'alias_match:' + objtype if objtype else 'alias_match'
@@ -114,9 +115,9 @@ class Cypher:
       "WHERE toLower(row) IN [x IN alias_match.Alias | toLower(x)]",
       "RETURN alias_match AS matched_node",
       "}",
-      f"RETURN matched_node AS {letter}",
+      f"RETURN row AS matched_name, matched_node AS {letter}",
       '} IN TRANSACTIONS OF 10000 ROWS',
-      f"RETURN {letter}"
+      f"RETURN matched_name, {letter}"
     ])
  
     if with_connectivity:
@@ -124,6 +125,18 @@ class Cypher:
     
     parameter = {'batch':names}
     return cypher, parameter
+
+
+  def aliasFT(names:list[str], ft_index='alias_ft'):
+    cypher = f"""
+      UNWIND $batch AS s
+      CALL (s) {{
+        CALL db.index.fulltext.queryNodes($ft_index, s) YIELD node, score
+        RETURN collect({{node: node, score: score}}) AS hits
+      }}
+      RETURN s AS search_string, hits
+    """
+    return cypher, {'ft_index': ft_index, 'batch': names}
 
 
   @staticmethod
@@ -502,7 +515,9 @@ class Cypher:
   @staticmethod
   def connect_objs(regulators:set[PSObject],targets:set[PSObject],
                    by_relProps:dict[str,list[str|int|float]]={}, dir=False):
-
+    '''
+      uses URNs to identify the regulator and target nodes in the graph.
+    '''
     parameters = dict()
     a = f'a:{Cypher.idents({obj.objtype() for obj in regulators})}'
     b = f'b:{Cypher.idents({obj.objtype() for obj in targets})}'
