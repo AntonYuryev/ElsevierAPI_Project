@@ -8,6 +8,7 @@ from ...utils.utils import execution_time, load_api_config, ThreadPoolExecutor, 
 from ..ResnetAPI.NetworkxObjects import OBJECT_TYPE,CHILDS,CONNECTIVITY,DBID, NONDIRECTIONAL, REFCOUNT, RESNET_REL_TYPES
 from neo4j import GraphDatabase, NotificationSeverity,Record
 from neo4j import ManagedTransaction as tx
+from neo4j.exceptions import ClientError
 from .cypher import Cypher
 from .postgres import PostgreSQL,pd
 
@@ -74,11 +75,15 @@ class neo4j_nx(GraphDatabase):
     row_count = max([len(par) for par in parameters.values() if isinstance(par, list)], default=0)
     request_name = parameters.get('request_name', cypher[:25])
     print(f'Executing cypher query "{request_name}" with {row_count} rows',flush=True)
-    with lock or nullcontext(),self.session() as session:
-      result = list(session.run(cypher,parameters))
-      if len(result) > 1:
-        print(f'Cypher query "{request_name}" returned {len(result)} records',flush=True)
-      return result,request_name
+    try:
+      with lock or nullcontext(),self.session() as session:
+        result = list(session.run(cypher,parameters))
+        if len(result) > 1:
+          print(f'Cypher query "{request_name}" returned {len(result)} records',flush=True)
+        return result,request_name
+    except Exception as e:
+      print(f'Cypher query "{request_name}" failed with exception: {e}',flush=True)
+      raise
     
 
   def write(self,cypher:str,parameters:dict=None,lock:Lock=None):
@@ -176,27 +181,57 @@ class neo4j_nx(GraphDatabase):
     return psobj
 
 
-  def find_nodes_by_names(self,names:list[str],objtypes=[], with_connectivity=False)->list[PSObject]:
+  def find_nodes_by_names(self, names:list[str], objtypes=[], with_connectivity=False,exact_match=True)->dict[str,list[PSObject]]:
     '''
     input:
       objtype (label) can be empty, but the query will be slower
     '''
-    objtype_str = '|'.join(objtypes) if objtypes else ''
-    cypher,params = Cypher.match_node_by_names(names,objtype_str,'a',with_connectivity)
-
-    nodes = []
-    # _unwind_ yields (records_list, request_name) tuples
-    params['request_name'] = f'Find {len(names)} nodes by names'
-    records, request_name = self.run_cypher(cypher,params)
-    if with_connectivity:
+    ftsearch, ftparams = Cypher.aliasFT(names)
+    ftparams['request_name'] = f'Alias fulltext search'
+    try:
+      records, request_name = self.run_cypher(ftsearch, ftparams)
+      to_return = dict()
       for record in records:
-        if record:
-          node = self.__record2psobj(record[0])
-          node.update_with_value(CONNECTIVITY,record[1])
-          nodes.append(node)
-    else:
-      nodes.extend([self.__record2psobj(record[0]) for record in records if record])
-    return nodes
+        search_string = record["search_string"]
+        hits = record["hits"]
+        match_nodes = []
+        for h in hits:
+          node = self.__record2psobj(h["node"])
+          node.set_property('AliasSearchScore', h["score"])
+          if exact_match:
+            node_aliases = node.get_props('Alias') + [node.name()]
+            if search_string.lower() in {s.lower() for s in node_aliases}:
+              match_nodes.append(node)
+          else:
+            match_nodes.append(node)
+        else:
+          to_return[search_string] = match_nodes
+      return to_return
+    except ClientError as e:
+      if e.code == "Neo.ClientError.Procedure.ProcedureCallFailed" and "no such fulltext" in (e.message or ""):
+        objtype_str = '|'.join(objtypes) if objtypes else ''
+        cypher,params = Cypher.match_node_by_names(names,objtype_str,'a',with_connectivity)
+
+        to_return = defaultdict(list)
+        # _unwind_ yields (records_list, request_name) tuples
+        params['request_name'] = f'Find {len(names)} nodes by names'
+        records, request_name = self.run_cypher(cypher,params)
+        if with_connectivity:
+          for record in records:
+            if record:
+              name = record[0]
+              node = self.__record2psobj(record[1])
+              node.update_with_value(CONNECTIVITY,record[2])
+              to_return[name].append(node)
+        else:
+          for record in records:
+            if record:
+              name = record[0]
+              node = self.__record2psobj(record[1])
+              to_return[name].append(node)
+      else:
+        raise
+    return dict(to_return)
 
 
   def _triple2psrel(self, triple:neo4j.Record,add_reldbid=False)->PSRelation:
@@ -312,6 +347,9 @@ class neo4j_nx(GraphDatabase):
   def connect_objs(self,regulators:set[PSObject],targets:set[PSObject],
                    by_relProps:dict[str,list[str|int|float]]={}, dir=False,
                    with_references=True,edge_duplication=True)->ResnetGraph:
+    '''
+      uses URNs to identify the regulator and target nodes in the graph.
+    '''
     request_name = f'Connect {len(regulators)} regulators and {len(targets)} targets'
     cypher,params = Cypher.connect_objs(regulators,targets,by_relProps,dir)
     params['with_references'] = with_references
