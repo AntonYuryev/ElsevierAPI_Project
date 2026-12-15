@@ -174,13 +174,15 @@ class Indications4targets(SemanticSearch):
     '''
     if isinstance(self.params['target_names'], dict): # "target have weights in weight dictionary format"
       targets_names = list(self.params['target_names'].keys())
-      self.__targets__ = set(self.neo4j.find_nodes_by_names(targets_names,self.params['target_types']))
+      names2nodes = self.neo4j.find_nodes_by_names(targets_names,self.params['target_types'])
+      [self.__targets__.update(n) for n in names2nodes.values()]
       for t in self.__targets__:
         t['target weight'] = self.params['target_names'][t.name()]
       self.targets_have_weights = True
     else:
       targets_names = list(self.params['target_names'])
-      self.__targets__ = set(self.neo4j.find_nodes_by_names(targets_names,self.params['target_types']))
+      names2nodes = self.neo4j.find_nodes_by_names(targets_names,self.params['target_types'])
+      [self.__targets__.update(n) for n in names2nodes.values()]
       self.targets_have_weights = False
 
     if self.__targets__:
@@ -278,9 +280,13 @@ class Indications4targets(SemanticSearch):
             for p_name in p_names:
               partner_weight = _4target_names[target_name].get_prop('target weight',if_missing_return=0)
               partner_names[str(p_name).lower()] = (p_class,partner_weight)
-              targets = self.neo4j.find_nodes_by_names([target_name])
-              partner = self.neo4j.find_nodes_by_names([p_name])
-              _t2pG_ = self.neo4j.connect_objs(targets, partner)
+              names2targets = self.neo4j.find_nodes_by_names([target_name])
+              names2partner = self.neo4j.find_nodes_by_names([p_name])
+              targets = set()
+              [targets.update(ns) for ns in names2targets.values()]
+              partners = set()
+              [partners.update(ns) for ns in names2partner.values()]
+              _t2pG_ = self.neo4j.connect_objs(targets, partners)
               t2pG =  t2pG.compose(_t2pG_)
 
     nodes = t2pG._get_nodes()
@@ -757,8 +763,10 @@ class Indications4targets(SemanticSearch):
       if not hasattr(self,'mustbe_indications'):
         ontology_group_names = self.params['include_indications4ontology_groups']
         print(f'Loading indications from {ontology_group_names} ontology group')
-        ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
-        self.mustbe_indications = self.neo4j.retrieve_childs(ontology_groups,self.max_ontology_parent)
+        names2ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
+        ontology_groups = set()
+        [ontology_groups.update(ns) for ns in names2ontology_groups.values()]
+        self.mustbe_indications = self.neo4j.retrieve_childs(list(ontology_groups),self.max_ontology_parent)
                 
       if self.__moa() == ANTAGONIST:
         if self.params.get('add_abstcooccur',False) or self.__coocG__:
@@ -777,8 +785,10 @@ class Indications4targets(SemanticSearch):
       if not hasattr(self,'mustbe_toxicities'):
         ontology_group_names = self.params['include_toxicity4ontology_groups']
         print(f'Loading toxicities from {ontology_group_names} ontology group')
-        ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
-        self.mustbe_toxicities = self.neo4j.retrieve_childs(ontology_groups,self.max_ontology_parent)
+        names2ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
+        ontology_groups = set()
+        [ontology_groups.update(ns) for ns in names2ontology_groups.values()]
+        self.mustbe_toxicities = self.neo4j.retrieve_childs(list(ontology_groups),self.max_ontology_parent)
           
       if self.__moa() == ANTAGONIST:
         len_before = len(self.__indications4antagonists__)
@@ -793,8 +803,10 @@ class Indications4targets(SemanticSearch):
       if not hasattr(self,'mustnotbe'):
         ontology_group_names = self.params['exclude_ontology_groups']
         print(f'Loading excluded indications from {ontology_group_names} ontology group')  
-        ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
-        self.mustnotbe = self.neo4j.retrieve_childs(ontology_groups,self.max_ontology_parent)
+        names2ontology_groups = self.neo4j.find_nodes_by_names(ontology_group_names)
+        ontology_groups = set()
+        [ontology_groups.update(ns) for ns in names2ontology_groups.values()]
+        self.mustnotbe = self.neo4j.retrieve_childs(list(ontology_groups),self.max_ontology_parent)
 
       len_before = len(self.__indications4antagonists__)
       self.__indications4antagonists__ = self.__indications4antagonists__.difference(self.mustnotbe)
