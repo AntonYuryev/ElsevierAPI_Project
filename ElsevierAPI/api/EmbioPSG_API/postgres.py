@@ -687,6 +687,11 @@ class PostgreSQL:
         return dict()
 
 
+  @staticmethod
+  def attr_id(attr:str, value:str)->int:
+    return deterministic_hash64(f"{attr}|{value}")
+
+
   def _insert_node_(self,node:PSObject):
     '''
     Inserts a node into the Postgres database.
@@ -697,7 +702,7 @@ class PostgreSQL:
     attr_ids = []
     for attr_name, attr_values in node.items():
       for val in attr_values:
-        attr_id = deterministic_hash64(f"{attr_name}|{val}")
+        attr_id = self.attr_id(attr_name, val)
         attr_row = (attr_id, attr_name, val)
         node_attrs.append(attr_row)
         attr_ids.append(attr_id)
@@ -748,7 +753,7 @@ class PostgreSQL:
       attr_ids = []
       for attr_name, attr_values in node.items():
         for val in attr_values:
-          attr_id = deterministic_hash64(f"{attr_name}|{val}")
+          attr_id = self.__class__.attr_id(attr_name, val)
           attributes[attr_id] = (attr_id, attr_name, str(val))
           attr_ids.append(attr_id)
       # Text array literals allow different attribute counts for each node.
@@ -1042,16 +1047,18 @@ class PostgreSQL:
                        chunk_size=30000, attempts=3, only_greater=True)->list[tuple[list[int],int,int]]:
     '''
     input:
-      relid_sentnums - [(RelationID, RelationNumberOfSentences)]; RelationID is an integer or list of integers
+      relid_sentnums - [(RelationID, Neo4jRelationNumberOfSentences)]; RelationID is an integer or list of integers
       chunk_size - number of relations sent to Postgres per query
       Up to 10 chunks execute concurrently using independent connections.
       A chunk that exhausts its retries raises its database error.
       only_greater - if True, only return relations whose sentence count in Postgres exceeds that in Neo4j
     output:
       [(relation_ids, sentcount, refcount)] for relations whose sentence count in Postgres
-      exceeds RelationNumberOfSentences in Neo4j, if only_greater is True.
-      If only_greater is False, all relations whose sentence count unequal to that in Neo4j are returned.
+      exceeds Neo4jRelationNumberOfSentences, if only_greater is True.
+      If only_greater is False, all relations whose sentence count unequal to Neo4jRelationNumberOfSentences are returned.
       Counts are aggregated across each relationship's complete ID list.
+      Refcount uses each row's first non-null identifier: doi, pmid, pii, embase,
+      pui, then title, and counts distinct identifiers across the group.
     '''
     # Prepare the SQL query to fetch reference counts for relations whose sentence count in Postgres exceeds that in Neo4j
     # JSON records support variable-length ID lists, unlike PostgreSQL multidimensional arrays.
@@ -1065,14 +1072,9 @@ class PostgreSQL:
                     COUNT(r.unique_id) FILTER (WHERE r.msrc IS NOT NULL)::bigint AS sentcount,
                     
                     -- Calculates refcount across ALL rows matched to b.id
-                    CASE 
-                        WHEN COUNT(r.doi) > 0 THEN COUNT(DISTINCT r.doi)
-                        WHEN COUNT(r.pmid) > 0 THEN COUNT(DISTINCT r.pmid)
-                        WHEN COUNT(r.pii) > 0 THEN COUNT(DISTINCT r.pii)
-                        WHEN COUNT(r.embase) > 0 THEN COUNT(DISTINCT r.embase)
-                        WHEN COUNT(r.pui) > 0 THEN COUNT(DISTINCT r.pui)
-                        ELSE COUNT(DISTINCT r.title) 
-                      END::bigint AS refcount
+                    COUNT(DISTINCT COALESCE(
+                        r.doi, r.pmid, r.pii, r.embase, r.pui, r.title
+                      ))::bigint AS refcount
                   FROM BatchInput b
                   --- LEFT JOIN must be used in the query to retain batches with sentnum = 0 when sign is !=
                   LEFT JOIN {self.schema}.reference r 
@@ -1117,3 +1119,93 @@ class PostgreSQL:
         results.extend(rows)
         print(f'Processed {min(index*chunk_size, total)} out of {total} relations: {len(results)} need refcount update', flush=True)
     return results
+
+
+  def yield_nodeIDs(self,chunk_size = 5000):
+    sql = f'select distinct id from {self.schema}.node'
+    with self.db.cursor() as cur:
+      cur.execute(sql)
+      while True:
+        rows = cur.fetchmany(chunk_size)
+        if not rows:
+            break
+        else:
+          yield rows
+
+
+  def refcount4relids(self, relids:list[tuple[int,list[int]]],chunk_size=5000):
+    '''
+    input:
+      [(nodeID, [relatedIDs]), ...]
+    yields:
+      tuples of (nodeID, refcount), including zero for nodes without matching references
+    '''
+    sql = f'''
+      WITH BatchInput AS (
+        SELECT * FROM jsonb_to_recordset(%s::jsonb)
+        AS input(node_id bigint, related_ids bigint[])
+      )
+      SELECT b.node_id,
+        COUNT(DISTINCT COALESCE(r.doi,r.pmid,r.pii,r.embase,r.pui,r.title))::bigint AS refcount,
+        MAX(cardinality(b.related_ids)) AS relcount
+      FROM BatchInput b
+      LEFT JOIN {self.schema}.reference r
+        ON r.id = ANY(b.related_ids)
+        AND r.msrc IS NOT NULL
+      GROUP BY b.node_id, b.related_ids
+    '''
+
+    refcounts = {}
+    if not relids:
+      return refcounts
+    with self.read_conn() as conn, conn.cursor() as cur: # own connection per thread: callers run this in parallel
+      for start in range(0, len(relids), chunk_size):
+        batch = [
+          {'node_id':node_id, 'related_ids':related_ids}
+          for node_id, related_ids in relids[start:start+chunk_size]
+        ]
+        cur.execute(sql, (Json(batch),))
+        yield from cur.fetchall()
+
+
+  def add_node_attr(self, node_id:int, attrName:str, value):
+    '''Upserts an attribute value and appends its ID to the existing node's attributes.'''
+    attr_id = self.__class__.attr_id(node_id, attrName) #permanent attr_id for single value property
+    attr_sql = SQL(
+      'INSERT INTO {}.attr (id, name, value) VALUES (%s, %s, %s) '
+      'ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value'
+    ).format(Identifier(self.schema))
+    node_sql = SQL(
+      'UPDATE {}.node SET attributes = array_append(attributes, %s::bigint) '
+      'WHERE id = %s AND %s::bigint NOT IN (attributes)'
+    ).format(Identifier(self.schema))
+    with self.db:
+      with self.db.cursor() as cur:
+        cur.execute(attr_sql, (attr_id, attrName, str(value)))
+        cur.execute(node_sql, (attr_id, node_id, attr_id))
+
+
+  def write_refcounts(self, refcounts:dict[int,float], reltype:str, chunk_size=5000):
+    '''
+    Writes node attribute "Citation density (reltype)" = refcount for every nodeID in refcounts.
+    The attribute has one permanent row in attr per node (see add_node_attr), so rerunning overwrites the value.
+    '''
+    attrName = f'Citation density ({reltype})'
+    # one statement per table and batch (unnest of arrays) instead of one round trip per node: executemany() sends every row separately
+    attr_sql = SQL(
+      'INSERT INTO {}.attr (id, name, value) SELECT v.id, %s, v.value FROM unnest(%s::bigint[], %s::text[]) AS v(id, value) '
+      'ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value'
+    ).format(Identifier(self.schema))
+    node_sql = SQL(
+      'UPDATE {0}.node n SET attributes = array_append(n.attributes, v.aid) '
+      'FROM unnest(%s::bigint[], %s::bigint[]) AS v(aid, nid) '
+      'WHERE n.id = v.nid AND NOT (v.aid = ANY(COALESCE(n.attributes, ARRAY[]::bigint[])))'
+    ).format(Identifier(self.schema))
+    items = [(self.__class__.attr_id(node_id, attrName), node_id, str(refcount)) for node_id, refcount in refcounts.items()]
+    with self.db.cursor() as cur:
+      for start in range(0, len(items), chunk_size):
+        batch = items[start:start+chunk_size]
+        attr_ids = [aid for aid,_,_ in batch]
+        cur.execute(attr_sql, (attrName, attr_ids, [val for _,_,val in batch]))
+        cur.execute(node_sql, (attr_ids, [node_id for _,node_id,_ in batch]))
+    self.db.commit()
