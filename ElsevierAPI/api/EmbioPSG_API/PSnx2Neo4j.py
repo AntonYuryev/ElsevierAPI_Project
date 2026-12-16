@@ -1753,7 +1753,7 @@ class neo4j_nx(GraphDatabase):
       number of nodes updated
     '''
     start = time.time()
-    wanted = set(node_ids) if node_ids else None
+    wanted = {int(i) for i in node_ids} if node_ids else None # NodeID is stored as text in some nodes: compare as integers
     write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
     written = [0]
 
@@ -1782,7 +1782,7 @@ class neo4j_nx(GraphDatabase):
     rel_total = records[0]['c'] if records else 0
     passes = max(1, -(-rel_total // MAX_RELS_PER_PASS))
     print(f'{rel_type}: {rel_total} relations, collecting RelationIDs of nodes in {passes} pass(es)', flush=True)
-    pass_cypher = (f'MATCH (s)-[r:{ident}]-() WHERE s.NodeID IS NOT NULL AND abs(s.NodeID) % $passes = $pass '
+    pass_cypher = (f'MATCH (s)-[r:{ident}]-() WHERE s.NodeID IS NOT NULL AND coalesce(abs(toInteger(s.NodeID)) % $passes, 0) = $pass '
                    'RETURN s.NodeID AS nodeID, collect(DISTINCT r.RelationID) AS relation_ids')
     refcount_futures = []
     # Postgres works on finished batches while the next pass is still being read from Neo4j
@@ -1791,12 +1791,13 @@ class neo4j_nx(GraphDatabase):
       for pass_no in range(passes):
         records,_ = self.run_cypher(pass_cypher, {'passes': passes, 'pass': pass_no, 'request_name': f'{rel_type}_relids_pass_{pass_no+1}_of_{passes}'})
         for record in records:
-          if wanted is not None and record['nodeID'] not in wanted:
+          nodeID = int(record['nodeID'])
+          if wanted is not None and nodeID not in wanted:
             continue
           relation_ids = []
           for rid in record['relation_ids']: # RelationID is a list in merged relations
             relation_ids += rid if isinstance(rid,list) else [rid]
-          node2relids.append((record['nodeID'], list(set(relation_ids))))
+          node2relids.append((nodeID, list(set(relation_ids))))
           if len(node2relids) >= chunk_size:
             refcount_futures.append(ex2.submit(refcounts2db, node2relids))
             node2relids = []
