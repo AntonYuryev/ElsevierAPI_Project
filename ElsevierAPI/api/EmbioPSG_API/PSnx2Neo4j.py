@@ -4,7 +4,7 @@ from threading import Lock
 from numpy import nan as NAN
 from collections import Counter, defaultdict
 from ..ResnetAPI.ResnetGraph import ResnetGraph, PSObject, PSRelation, RELATIONID,df
-from ...utils.utils import execution_time, load_api_config, ThreadPoolExecutor, unpack,as_completed,print_error_info,deterministic_hash64
+from ...utils.utils import execution_time, load_api_config, ThreadPoolExecutor, unpack,as_completed,print_error_info,deterministic_hash64,list2chunks_generator
 from ..ResnetAPI.NetworkxObjects import OBJECT_TYPE,CHILDS,CONNECTIVITY,DBID, NONDIRECTIONAL, REFCOUNT, RESNET_REL_TYPES
 from neo4j import GraphDatabase, NotificationSeverity,Record
 from neo4j import ManagedTransaction as tx
@@ -12,7 +12,9 @@ from neo4j.exceptions import ClientError
 from .cypher import Cypher
 from .postgres import PostgreSQL,pd
 
+
 NODECOLUMN2ATTR = {'id':DBID,'urn':'URN'}
+MAX_RELS_PER_PASS = 2_000_000 # node_citation_count(): relationships of one type collected per Neo4j pass
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -67,11 +69,12 @@ class neo4j_nx(GraphDatabase):
 
 
   def run_cypher(self,cypher:str,parameters:dict=None,lock:Lock=None)->tuple[list[Record], str]:
-    if parameters is None: parameters = dict()
     '''
     output:
       (result,request_name) where result is [Record] returned by Neo4j for the cypher
     '''
+    cypher_start = time.time()
+    if parameters is None: parameters = dict()
     row_count = max([len(par) for par in parameters.values() if isinstance(par, list)], default=0)
     request_name = parameters.get('request_name', cypher[:25])
     print(f'Executing cypher query "{request_name}" with {row_count} rows',flush=True)
@@ -79,7 +82,7 @@ class neo4j_nx(GraphDatabase):
       with lock or nullcontext(),self.session() as session:
         result = list(session.run(cypher,parameters))
         if len(result) > 1:
-          print(f'Cypher query "{request_name}" returned {len(result)} records',flush=True)
+          print(f'Cypher query "{request_name}" returned {len(result)} records in {execution_time(cypher_start)}',flush=True)
         return result,request_name
     except Exception as e:
       print(f'Cypher query "{request_name}" failed with exception: {e}',flush=True)
@@ -102,6 +105,7 @@ class neo4j_nx(GraphDatabase):
     output:
       Yields tuples of ([Record], request_name) for each cypher query executed in parallel.
     '''
+    cypher_start = time.time()
     print(f'Executing {len(cypher_params)} cypher batches in parallel',flush=True)
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='unwind') as ex:
       futures = dict()
@@ -113,7 +117,7 @@ class neo4j_nx(GraphDatabase):
       for future in as_completed(futures):
         request_name = futures[future]
         result = future.result()
-        print(f'Cypher query "{request_name}" completed with {len(result[0])} records')
+        print(f'Cypher query "{request_name}" completed with {len(result[0])} records in {execution_time(cypher_start)}')
         yield result # yields ([Record], request_name) tuple
 
 
@@ -124,6 +128,7 @@ class neo4j_nx(GraphDatabase):
     output:
       Yields tuples of ([Record], request_name) for each cypher batch executed in parallel.
     '''
+    cypher_start = time.time()
     print(f'Executing {len(cypher_params)} cypher batches in parallel',flush=True)
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='unwind_write') as ex:
       futures = dict()
@@ -135,7 +140,7 @@ class neo4j_nx(GraphDatabase):
     for future in as_completed(futures):
       request_name = futures[future]
       result = future.result()
-      print(f'Cypher query "{request_name}" completed with {len(result[0])} records',flush=True)
+      print(f'Cypher query "{request_name}" completed with {len(result[0])} records in {execution_time(cypher_start)}',flush=True)
       yield result # yields ([Record], request_name) tuple
 
 
@@ -1594,6 +1599,7 @@ class neo4j_nx(GraphDatabase):
       except Exception as e:
         print(f'Indexes are still being built, continuing: {e}',flush=True)
 
+
   def update_refcount(self, only_greater=True, update_props=True):
     '''
     updates RelationNumberOfSentences/RelationNumberOfReferences of Neo4j relations from Postgres and,
@@ -1734,3 +1740,71 @@ class neo4j_nx(GraphDatabase):
       updated += records[0]['updated'] if records else 0
       print(f'{reltype}: properties of {updated} relations updated so far out of {len(rows)} with property values in Postgres',flush=True)
     return updated
+
+
+  def node_citation_count(self,node_ids:list[int], rel_type:str,chunk_size=5000)->int:
+    '''
+    input:
+      node_ids: NodeIDs of the seed nodes to update. If empty, all nodes that have at least one relation of rel_type are used
+      rel_type: relation type (Neo4j relationship type)
+    For every node counts distinct references (Postgres) of all its rel_type relations and writes the number
+    to the node attribute "Citation density (rel_type)" in Postgres.
+    output:
+      number of nodes updated
+    '''
+    start = time.time()
+    wanted = set(node_ids) if node_ids else None
+    write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
+    written = [0]
+
+    def refcounts2db(node2relids:list[tuple[int,list[int]]]):
+      postgres_start = time.time()
+      print(f'Counting citations for {len(node2relids)} nodes', flush=True)
+      ref_densities = dict()
+      for nodeID, refcount, relcount in self.postgres.refcount4relids(node2relids, chunk_size=chunk_size):
+        ref_densities[nodeID] = f'{refcount}/{relcount}'
+      if ref_densities:
+        print(f'Writing citation density for {len(ref_densities)} nodes to Postgres', flush=True)
+        with write_lock:
+          self.postgres.write_refcounts(ref_densities, reltype=rel_type)
+          written[0] += len(ref_densities)
+          print(f'Finished writing citation densities for {len(ref_densities)} nodes to Postgres in {execution_time(postgres_start)}', flush=True)
+          print(f'{rel_type}: citation count of {written[0]} nodes updated so far in {execution_time(start)}',flush=True) # shown while Neo4j is still running
+      return len(ref_densities)
+
+    print(f'Starting citation count update for relation type: {rel_type}', flush=True)
+    # RelationIDs of all nodes are collected by scanning the relationships of rel_type, NOT by looking up every node by NodeID:
+    # "MATCH (s {NodeID: x})" without a label cannot use an index and scans all nodes for every seed (about 1 s per seed in a
+    # database of 4 million nodes). Scanning the relationships of one type takes seconds. Types with many relationships are split into
+    # several passes by abs(NodeID) % passes, so that no single pass has to hold all RelationIDs in memory
+    ident = Cypher.ident(rel_type)
+    records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount'})
+    rel_total = records[0]['c'] if records else 0
+    passes = max(1, -(-rel_total // MAX_RELS_PER_PASS))
+    print(f'{rel_type}: {rel_total} relations, collecting RelationIDs of nodes in {passes} pass(es)', flush=True)
+    pass_cypher = (f'MATCH (s)-[r:{ident}]-() WHERE s.NodeID IS NOT NULL AND abs(s.NodeID) % $passes = $pass '
+                   'RETURN s.NodeID AS nodeID, collect(DISTINCT r.RelationID) AS relation_ids')
+    refcount_futures = []
+    # Postgres works on finished batches while the next pass is still being read from Neo4j
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix='NodeCitationCountPostgres') as ex2:
+      node2relids = []
+      for pass_no in range(passes):
+        records,_ = self.run_cypher(pass_cypher, {'passes': passes, 'pass': pass_no, 'request_name': f'{rel_type}_relids_pass_{pass_no+1}_of_{passes}'})
+        for record in records:
+          if wanted is not None and record['nodeID'] not in wanted:
+            continue
+          relation_ids = []
+          for rid in record['relation_ids']: # RelationID is a list in merged relations
+            relation_ids += rid if isinstance(rid,list) else [rid]
+          node2relids.append((record['nodeID'], list(set(relation_ids))))
+          if len(node2relids) >= chunk_size:
+            refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+            node2relids = []
+      if node2relids: #leftovers
+        refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+
+      for f in as_completed(refcount_futures):
+        f.result()
+    
+    print(f"\033[92m{rel_type} citation count updated for: {written[0]} nodes in {execution_time(start)}\033[0m", flush=True)
+    return written[0]
