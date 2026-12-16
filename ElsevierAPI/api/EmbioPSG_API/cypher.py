@@ -177,12 +177,14 @@ class Cypher:
     '''
     targettypes = {o.objtype() for o in _4targets}
     targettypes_str = ','.join(["'" + str(t).replace('\\', '\\\\').replace("'", "\\'") + "'" for t in targettypes])
+    reltype = relProps.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
 
     cypher, params = Cypher.select_drugs(only_from)
     cypher = cypher[:-8] # remove "RETURN d"
     cypher += f'MATCH (t) WHERE any(label IN labels(t) WHERE label IN [{targettypes_str}])\n'
     cypher += f'AND t.URN IN $targeturnList\n'
-    cypher +=  'MATCH (d)-[r]->(t)'
+    cypher +=  f'MATCH (d)-[{r}]->(t)'
     if relProps:
       cypher = Cypher.add_relProps(cypher,relProps)
     cypher += '\nRETURN d,r,t'
@@ -336,7 +338,7 @@ class Cypher:
       if not values:
         continue
       if prop == OBJECT_TYPE:
-          conditions.append(f"type({letter}) IN [{Cypher.__list2str(values)}]")
+        raise NotImplementedError("Use [r:<reltype>] to filter by relation type")
       elif prop == REFCOUNT:
           val = values[0] if isinstance(values, list) else values
           conditions.append(f"{letter}.{Cypher.ident(prop)} {Cypher.refcount_cmp(val)}")
@@ -371,22 +373,24 @@ class Cypher:
       by_relProps = {reltype:[propValue1,propValue2,...]},
       use OBJECT_TYPE string to specify filtering by relation type
     '''
+    reltype = _2neighbor_types.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
     if in_prop == OBJECT_TYPE:
       parameters = dict()
       seeds = Cypher.idents(seeds_with_values)
       if _2neighbor_types:
         neigbors = Cypher.idents(_2neighbor_types)
-        cypher = f'MATCH (n:{neigbors})-[r]-(s:{seeds})\n'
+        cypher = f'MATCH (n:{neigbors})-[{r}]-(s:{seeds})\n'
       else:
-        cypher = f'MATCH (n)-[r]-(s:{seeds})\n'
+        cypher = f'MATCH (n)-[{r}]-(s:{seeds})\n'
     else:
       cypher = f'WITH $propList AS props\nUNWIND props AS prop\nMATCH (s{{{Cypher.ident(in_prop)}:prop}})'
       parameters = {'propList':seeds_with_values}
       if _2neighbor_types:
         neigbors = Cypher.idents(_2neighbor_types)
-        cypher += f'MATCH (n:{neigbors})-[r]->(s)\n'
+        cypher += f'MATCH (n:{neigbors})-[{r}]->(s)\n'
       else:
-        cypher += 'MATCH (n)-[r]->(s)'
+        cypher += f'MATCH (n)-[{r}]->(s)'
 
     cypher = Cypher.add_relProps(cypher, by_relProps)
     cypher += '\nRETURN n,r,s'
@@ -400,22 +404,24 @@ class Cypher:
       by_relProps = {reltype:[propValue1,propValue2,...]},
       use OBJECT_TYPE string to specify filtering by relation type
     '''
+    reltype = _2neighbor_types.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
     if in_prop == OBJECT_TYPE:
       parameters = dict()
       seeds = Cypher.idents(seeds_with_values)
       if _2neighbor_types:
         neigbors = Cypher.idents(_2neighbor_types)
-        cypher = f'MATCH (s:{seeds})-[r]->(n:{neigbors})\n'
+        cypher = f'MATCH (s:{seeds})-[{r}]->(n:{neigbors})\n'
       else:
-        cypher = f'MATCH (s:{seeds})-[r]->(n)\n'
+        cypher = f'MATCH (s:{seeds})-[{r}]->(n)\n'
     else:
       cypher = f'WITH $propList AS props\nUNWIND props AS prop\nMATCH (s{{{Cypher.ident(in_prop)}:prop}})'
       parameters = {'propList':seeds_with_values}
       if _2neighbor_types:
         neigbors = Cypher.idents(_2neighbor_types)
-        cypher += f'MATCH (s)-[r]->(n:{neigbors})\n'
+        cypher += f'MATCH (s)-[{r}]->(n:{neigbors})\n'
       else:
-        cypher += 'MATCH (s)-[r]->(n)'
+        cypher += f'MATCH (s)-[{r}]->(n)'
 
     cypher = Cypher.add_relProps(cypher, by_relProps)
     cypher += '\nRETURN s,r,n'
@@ -423,8 +429,8 @@ class Cypher:
   
 
   @staticmethod
-  def expand(seeds_with_values:list[str],in_prop='Name', 
-            _2neighbor_types:list[str]=[],by_relProps:dict[str,list[str|int|float]]={},dir=''):
+  def expand(seeds_with_values:list[str],in_prop='Name', _2neighbor_types:list[str]=[],
+      by_relProps:dict[str,list[str|int|float]]={},dir=''):
     '''
       by_relProps = {reltype:[propValue1,propValue2,...]},
       use OBJECT_TYPE as key in by_relProps to specify filtering by relation type
@@ -434,20 +440,54 @@ class Cypher:
     neigbors = f'n:{Cypher.idents(_2neighbor_types)}' if _2neighbor_types else 'n'
     parameters = dict()
 
+    reltype = _2neighbor_types.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
     if dir == 'upstream':
-      cypher = f'MATCH ({neigbors})-[r]->({seeds})\n'
+      cypher = f'MATCH ({neigbors})-[{r}]->({seeds})\n'
     elif dir == 'downstream':
-      cypher = f'MATCH ({seeds})-[r]->({neigbors})\n'
+      cypher = f'MATCH ({seeds})-[{r}]->({neigbors})\n'
     else:
-      cypher = f'MATCH ({neigbors})-[r]-({seeds})\n'
+      cypher = f'MATCH ({neigbors})-[{r}]-({seeds})\n'
 
     if in_prop != OBJECT_TYPE:
-      cypher += f'WHERE s.{Cypher.ident(in_prop)} IN $propList\n'   
-      parameters = {'propList':seeds_with_values}
+      cypher += f'WHERE s.{Cypher.ident(in_prop)} IN $batch\n'   
+      parameters = {'batch':seeds_with_values}
 
     cypher = Cypher.add_relProps(cypher, by_relProps,add_where=False)
     cypher += '\nRETURN s,r,n'
     return cypher,parameters
+
+
+  @staticmethod
+  def relids4seeds(seeds_with_values:list[str],in_prop='NodeID', _2neighbor_types:list[str]=[],
+                        by_relProps:dict[str,list[str|int|float]]={},dir=''):
+    '''
+      Returns (query, parameters) yielding seed_value and distinct relation_ids.
+      Seeds without matching nodes or relations return an empty list.
+      Use OBJECT_TYPE as in_prop to match seed labels.
+      dir: '', 'upstream', 'downstream'.
+    '''
+    cypher = 'UNWIND $batch AS seed_value\nCALL (seed_value) {\n'
+    if in_prop == OBJECT_TYPE:
+      cypher += f'MATCH (s:{Cypher.idents(seeds_with_values)})\n'
+    else:
+      cypher += f'MATCH (s{{{Cypher.ident(in_prop)}:seed_value}})\n'
+
+    neighbors = f'n:{Cypher.idents(_2neighbor_types)}' if _2neighbor_types else 'n'
+    reltype = _2neighbor_types.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
+    if dir == 'upstream':
+      cypher += f'MATCH ({neighbors})-[{r}]->(s)\n'
+    elif dir == 'downstream':
+      cypher += f'MATCH (s)-[{r}]->({neighbors})\n'
+    else:
+      cypher += f'MATCH (s)-[{r}]-({neighbors})\n'
+
+    cypher = Cypher.add_relProps(cypher, by_relProps)
+    cypher += f'\nRETURN collect(DISTINCT r.{Cypher.ident(RELATIONID)}) AS relation_ids\n'
+    cypher += '}\nRETURN seed_value, relation_ids'
+    parameters = {'batch':seeds_with_values}
+    return cypher, parameters
 
 
   @staticmethod
@@ -501,11 +541,13 @@ class Cypher:
     if target_props:
       cypher += f'\nWHERE b.{Cypher.ident(target_propName)} IN $tarpropList\n'
       parameters['tarpropList'] = target_props
-    
+
+    reltype = by_relProps.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
     if dir:
-      cypher += f'MATCH (a)-[r]->(b)\n'
+      cypher += f'MATCH (a)-[{r}]->(b)\n'
     else:
-      cypher += f'MATCH (a)-[r]-(b)\n'
+      cypher += f'MATCH (a)-[{r}]-(b)\n'
     
     cypher = Cypher.add_relProps(cypher, by_relProps)
     cypher += '\nRETURN startNode(r) AS Regulator, r AS Relation, endNode(r) AS Target'
@@ -525,10 +567,12 @@ class Cypher:
     parameters['rURNs'] = [obj.urn() for obj in regulators]
     parameters['tURNs'] = [obj.urn() for obj in targets]
 
+    reltype = by_relProps.pop(OBJECT_TYPE, [])
+    r = f'r:{Cypher.idents(reltype)}' if reltype else 'r'
     if dir:
-      cypher = f'MATCH ({a})-[r]->({b})\n'
+      cypher = f'MATCH ({a})-[{r}]->({b})\n'
     else:
-      cypher = f'MATCH ({a})-[r]-({b})\n'
+      cypher = f'MATCH ({a})-[{r}]-({b})\n'
 
     cypher += """WHERE a.URN IN $rURNs AND b.URN IN $tURNs"""    
     cypher = Cypher.add_relProps(cypher, by_relProps,add_where=False)
