@@ -1146,12 +1146,12 @@ class PostgreSQL:
         AS input(node_id bigint, related_ids bigint[])
       )
       SELECT b.node_id,
-        COUNT(DISTINCT md5(COALESCE(r.doi,r.pmid,r.pii,r.embase,r.pui,r.title)))::bigint AS refcount, -- same expression as index reference_id_refkey_idx (id, md5(...)) WHERE msrc IS NOT NULL: allows an index-only scan
+        COUNT(DISTINCT r.unique_ref)::bigint AS refcount,
         MAX(cardinality(b.related_ids)) AS relcount
       FROM BatchInput b
       LEFT JOIN {self.schema}.reference r
         ON r.id = ANY(b.related_ids)
-        AND r.msrc IS NOT NULL
+        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets index reference_id_uref_idx (id) INCLUDE (unique_ref) answer by an index-only scan
       GROUP BY b.node_id, b.related_ids
     '''
 
