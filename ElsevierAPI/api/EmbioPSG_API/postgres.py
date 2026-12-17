@@ -1146,7 +1146,7 @@ class PostgreSQL:
         AS input(node_id bigint, related_ids bigint[])
       )
       SELECT b.node_id,
-        COUNT(DISTINCT COALESCE(r.doi,r.pmid,r.pii,r.embase,r.pui,r.title))::bigint AS refcount,
+        COUNT(DISTINCT md5(COALESCE(r.doi,r.pmid,r.pii,r.embase,r.pui,r.title)))::bigint AS refcount, -- same expression as index reference_id_refkey_idx (id, md5(...)) WHERE msrc IS NOT NULL: allows an index-only scan
         MAX(cardinality(b.related_ids)) AS relcount
       FROM BatchInput b
       LEFT JOIN {self.schema}.reference r
