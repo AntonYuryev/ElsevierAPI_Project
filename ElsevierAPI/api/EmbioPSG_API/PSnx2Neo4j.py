@@ -1742,7 +1742,7 @@ class neo4j_nx(GraphDatabase):
     return updated
 
 
-  def node_citation_count(self,node_ids:list[int], rel_type:str,chunk_size=5000)->int:
+  def node_citation_count(self,node_ids:list[int], rel_type:str,chunk_size=1000)->int:
     '''
     input:
       node_ids: NodeIDs of the seed nodes to update. If empty, all nodes that have at least one relation of rel_type are used
