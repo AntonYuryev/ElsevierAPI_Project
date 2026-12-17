@@ -1151,7 +1151,8 @@ class PostgreSQL:
       FROM BatchInput b
       LEFT JOIN {self.schema}.reference r
         ON r.id = ANY(b.related_ids)
-        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets index reference_id_uref_idx (id) INCLUDE (unique_ref) answer by an index-only scan
+        AND r.source = 'Medscan' -- citation count counts only literature asserted by Medscan
+        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets partial index reference_id_medscan_idx (id) INCLUDE (unique_ref) WHERE source = 'Medscan' answer by an index-only scan
       GROUP BY b.node_id, b.related_ids
     '''
 
