@@ -1138,7 +1138,7 @@ class PostgreSQL:
     input:
       [(nodeID, [relatedIDs]), ...]
     yields:
-      tuples of (nodeID, refcount), including zero for nodes without matching references
+      tuples of (nodeID, refcount, relcount), including zero for nodes without matching references
     '''
     sql = f'''
       WITH BatchInput AS (
