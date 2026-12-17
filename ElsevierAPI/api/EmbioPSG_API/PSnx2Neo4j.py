@@ -1758,11 +1758,21 @@ class neo4j_nx(GraphDatabase):
     written = [0]
 
     def refcounts2db(node2relids:list[tuple[int,list[int]]]):
+      try:
+        return _refcounts2db(node2relids)
+      except Exception as e: # otherwise the error stays hidden in the future until every pass is finished
+        import traceback
+        print(f'\033[91m{rel_type}: citation count of a batch of {len(node2relids)} nodes FAILED: {type(e).__name__}: {e}\033[0m\n{traceback.format_exc()}', flush=True)
+        raise
+
+    def _refcounts2db(node2relids:list[tuple[int,list[int]]]):
       postgres_start = time.time()
-      print(f'Counting citations for {len(node2relids)} nodes', flush=True)
+      nrels = sum(len(r) for _,r in node2relids)
+      print(f'Counting citations for {len(node2relids)} nodes ({nrels} RelationIDs) in Postgres...', flush=True)
       ref_densities = dict()
       for nodeID, refcount, relcount in self.postgres.refcount4relids(node2relids, chunk_size=chunk_size):
         ref_densities[nodeID] = f'{refcount}/{relcount}'
+      print(f'Counted citations for {len(ref_densities)} nodes ({nrels} RelationIDs) in {execution_time(postgres_start)}', flush=True)
       if ref_densities:
         print(f'Writing citation density for {len(ref_densities)} nodes to Postgres', flush=True)
         with write_lock:
