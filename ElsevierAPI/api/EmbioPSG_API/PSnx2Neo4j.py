@@ -1,6 +1,6 @@
 import atexit, csv, neo4j, re, time
 from contextlib import nullcontext
-from threading import Lock
+from threading import Event, Lock
 from numpy import nan as NAN
 from collections import Counter, defaultdict
 from ..ResnetAPI.ResnetGraph import ResnetGraph, PSObject, PSRelation, RELATIONID,df
@@ -15,6 +15,8 @@ from .postgres import PostgreSQL,pd
 
 NODECOLUMN2ATTR = {'id':DBID,'urn':'URN'}
 MAX_RELS_PER_PASS = 2_000_000 # node_citation_count(): relationships of one type collected per Neo4j pass
+MAX_IDS_PER_CITATION_BATCH = 100_000 # node_citation_count(): RelationIDs + NodeIDs sent to Postgres in one query (its sort spills to temp files on disk)
+CITATION_COUNT_WORKERS = 2 # node_citation_count(): Postgres queries running at the same time
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -1757,12 +1759,19 @@ class neo4j_nx(GraphDatabase):
     write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
     written = [0]
 
+    abort = Event() # set at the first disk-full error: no further batches are started
+
     def refcounts2db(node2relids:list[tuple[int,list[int]]]):
+      if abort.is_set():
+        return 0
       try:
         return _refcounts2db(node2relids)
       except Exception as e: # otherwise the error stays hidden in the future until every pass is finished
         import traceback
         print(f'\033[91m{rel_type}: citation count of a batch of {len(node2relids)} nodes FAILED: {type(e).__name__}: {e}\033[0m\n{traceback.format_exc()}', flush=True)
+        if type(e).__name__ in ('DiskFull','OutOfMemory') or getattr(e,'pgcode',None) in ('53100','53200'):
+          abort.set()
+          print(f'\033[91m{rel_type}: Postgres is out of disk space or memory - stopping the citation count. Free space on the Postgres server and run it again.\033[0m', flush=True)
         raise
 
     def _refcounts2db(node2relids:list[tuple[int,list[int]]]):
@@ -1796,9 +1805,12 @@ class neo4j_nx(GraphDatabase):
                    'RETURN s.NodeID AS nodeID, collect(DISTINCT r.RelationID) AS relation_ids')
     refcount_futures = []
     # Postgres works on finished batches while the next pass is still being read from Neo4j
-    with ThreadPoolExecutor(max_workers=5, thread_name_prefix='NodeCitationCountPostgres') as ex2:
+    with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='NodeCitationCountPostgres') as ex2:
       node2relids = []
+      batch_cost = 0 # RelationIDs + NodeIDs of the current batch
       for pass_no in range(passes):
+        if abort.is_set():
+          break
         records,_ = self.run_cypher(pass_cypher, {'passes': passes, 'pass': pass_no, 'request_name': f'{rel_type}_relids_pass_{pass_no+1}_of_{passes}'})
         for record in records:
           nodeID = int(record['nodeID'])
@@ -1807,15 +1819,31 @@ class neo4j_nx(GraphDatabase):
           relation_ids = []
           for rid in record['relation_ids']: # RelationID is a list in merged relations
             relation_ids += rid if isinstance(rid,list) else [rid]
-          node2relids.append((nodeID, list(set(relation_ids))))
+          relation_ids = list(set(relation_ids))
+          cost = len(relation_ids) + 1
+          # a batch is closed before it would exceed the budget; a node with more RelationIDs than the budget gets a batch of its own
+          if node2relids and batch_cost + cost > MAX_IDS_PER_CITATION_BATCH:
+            refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+            node2relids = []
+            batch_cost = 0
+          node2relids.append((nodeID, relation_ids))
+          batch_cost += cost
           if len(node2relids) >= chunk_size:
             refcount_futures.append(ex2.submit(refcounts2db, node2relids))
             node2relids = []
-      if node2relids: #leftovers
+            batch_cost = 0
+        records = None
+      if node2relids and not abort.is_set(): #leftovers
         refcount_futures.append(ex2.submit(refcounts2db, node2relids))
 
+      first_error = None
       for f in as_completed(refcount_futures):
-        f.result()
-    
+        try:
+          f.result()
+        except Exception as e:
+          first_error = first_error or e
+      if first_error is not None:
+        raise first_error # the runner stops here: the remaining relation types would fail the same way
+
     print(f"\033[92m{rel_type} citation count updated for: {written[0]} nodes in {execution_time(start)}\033[0m", flush=True)
     return written[0]
