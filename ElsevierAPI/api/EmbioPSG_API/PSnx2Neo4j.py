@@ -15,8 +15,9 @@ from .postgres import PostgreSQL,pd
 
 NODECOLUMN2ATTR = {'id':DBID,'urn':'URN'}
 MAX_RELS_PER_PASS = 2_000_000 # node_citation_count(): relationships of one type collected per Neo4j pass
-MAX_IDS_PER_CITATION_BATCH = 100_000 # node_citation_count(): RelationIDs + NodeIDs sent to Postgres in one query (its sort spills to temp files on disk)
-CITATION_COUNT_WORKERS = 2 # node_citation_count(): Postgres queries running at the same time
+import os as _os
+MAX_IDS_PER_CITATION_BATCH = int(_os.environ.get('CITATION_BATCH_IDS', 100_000)) # node_citation_count(): RelationIDs + NodeIDs sent to Postgres in one query (its sort spills to temp files on disk)
+CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_citation_count(): Postgres queries running at the same time
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -1744,7 +1745,7 @@ class neo4j_nx(GraphDatabase):
     return updated
 
 
-  def node_citation_count(self,node_ids:list[int], rel_type:str,chunk_size=1000)->int:
+  def node_citation_count(self,node_ids:list[int], rel_type:str)->int:
     '''
     input:
       node_ids: NodeIDs of the seed nodes to update. If empty, all nodes that have at least one relation of rel_type are used
@@ -1756,16 +1757,34 @@ class neo4j_nx(GraphDatabase):
     '''
     start = time.time()
     wanted = {int(i) for i in node_ids} if node_ids else None # NodeID is stored as text in some nodes: compare as integers
+    total_nodes = len(wanted) if wanted else 0 # for the progress / time-left message
     write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
     written = [0]
 
     abort = Event() # set at the first disk-full error: no further batches are started
 
-    def refcounts2db(node2relids:list[tuple[int,list[int]]]):
+    def progress_text() -> str:
+      '''
+      "Regulation: 3,941 of 132,898 nodes done (3.0%), estimated time left ~ 10 h 25 min". Shown in the progress box of the app, which
+      displays the last log line, so it is added to the lines printed while Postgres is working. The time left is the time used so far
+      divided by the share of the nodes done: batches are mixed over all nodes, so the speed so far is a fair guide to the rest.
+      '''
+      done = written[0]
+      if not total_nodes:
+        return ''
+      if done <= 0:
+        return f'{rel_type}: 0 of {total_nodes:,} nodes done, estimated time left: calculating...'
+      elapsed = time.time() - start
+      left = elapsed * (total_nodes - done) / done if done < total_nodes else 0
+      hours, rest = divmod(int(left), 3600)
+      text = (f'{hours} h {rest // 60} min' if hours else (f'{rest // 60} min' if rest >= 60 else f'{rest} s'))
+      return f'{rel_type}: {done:,} of {total_nodes:,} nodes done ({100.0 * done / total_nodes:.1f}%), estimated time left ~ {text}'
+
+    def refcounts2db(node2relids:list[tuple[int,list[int]]],batch_size:int):
       if abort.is_set():
         return 0
       try:
-        return _refcounts2db(node2relids)
+        return _refcounts2db(node2relids,batch_size=batch_size)
       except Exception as e: # otherwise the error stays hidden in the future until every pass is finished
         import traceback
         print(f'\033[91m{rel_type}: citation count of a batch of {len(node2relids)} nodes FAILED: {type(e).__name__}: {e}\033[0m\n{traceback.format_exc()}', flush=True)
@@ -1774,12 +1793,13 @@ class neo4j_nx(GraphDatabase):
           print(f'\033[91m{rel_type}: Postgres is out of disk space or memory - stopping the citation count. Free space on the Postgres server and run it again.\033[0m', flush=True)
         raise
 
-    def _refcounts2db(node2relids:list[tuple[int,list[int]]]):
+    def _refcounts2db(node2relids:list[tuple[int,list[int]]],batch_size:int):
       postgres_start = time.time()
       nrels = sum(len(r) for _,r in node2relids)
-      print(f'Counting citations for {len(node2relids)} nodes ({nrels} RelationIDs) in Postgres...', flush=True)
+      eta = progress_text()
+      print(f'Counting citations for {len(node2relids)} nodes ({nrels} RelationIDs) in Postgres...' + (f' [{eta}]' if eta else ''), flush=True)
       ref_densities = dict()
-      for nodeID, refcount, relcount in self.postgres.refcount4relids(node2relids, chunk_size=chunk_size):
+      for nodeID, refcount, relcount in self.postgres.refcount4relids(node2relids, chunk_size=batch_size):
         ref_densities[nodeID] = f'{refcount}/{relcount}'
       print(f'Counted citations for {len(ref_densities)} nodes ({nrels} RelationIDs) in {execution_time(postgres_start)}', flush=True)
       if ref_densities:
@@ -1788,7 +1808,8 @@ class neo4j_nx(GraphDatabase):
           self.postgres.write_refcounts(ref_densities, reltype=rel_type)
           written[0] += len(ref_densities)
           print(f'Finished writing citation densities for {len(ref_densities)} nodes to Postgres in {execution_time(postgres_start)}', flush=True)
-          print(f'{rel_type}: citation count of {written[0]} nodes updated so far in {execution_time(start)}',flush=True) # shown while Neo4j is still running
+          eta = progress_text()
+          print(f'{rel_type}: citation count of {written[0]} nodes updated so far in {execution_time(start)}' + (f' - {eta}' if eta else ''),flush=True) # shown while Neo4j is still running
       return len(ref_densities)
 
     print(f'Starting citation count update for relation type: {rel_type}', flush=True)
@@ -1805,6 +1826,7 @@ class neo4j_nx(GraphDatabase):
                    'RETURN s.NodeID AS nodeID, collect(DISTINCT r.RelationID) AS relation_ids')
     refcount_futures = []
     # Postgres works on finished batches while the next pass is still being read from Neo4j
+    postgres_batch_size = min(MAX_IDS_PER_CITATION_BATCH // CITATION_COUNT_WORKERS, 10000)
     with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='NodeCitationCountPostgres') as ex2:
       node2relids = []
       batch_cost = 0 # RelationIDs + NodeIDs of the current batch
@@ -1820,21 +1842,22 @@ class neo4j_nx(GraphDatabase):
           for rid in record['relation_ids']: # RelationID is a list in merged relations
             relation_ids += rid if isinstance(rid,list) else [rid]
           relation_ids = list(set(relation_ids))
-          cost = len(relation_ids) + 1
+          cost = len(relation_ids) + 1 # +1 accounts for the nodeID itself
           # a batch is closed before it would exceed the budget; a node with more RelationIDs than the budget gets a batch of its own
-          if node2relids and batch_cost + cost > MAX_IDS_PER_CITATION_BATCH:
-            refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+          if node2relids and batch_cost + cost > MAX_IDS_PER_CITATION_BATCH: #keeps temp disk space memory down
+            refcount_futures.append(ex2.submit(refcounts2db, node2relids, postgres_batch_size))
             node2relids = []
             batch_cost = 0
           node2relids.append((nodeID, relation_ids))
           batch_cost += cost
-          if len(node2relids) >= chunk_size:
-            refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+   # chunk_size should be <= MAX_IDS_PER_CITATION_BATCH/2
+          if len(node2relids) >= postgres_batch_size:#limit for number of NodeID batch size
+            refcount_futures.append(ex2.submit(refcounts2db, node2relids, postgres_batch_size))
             node2relids = []
             batch_cost = 0
         records = None
       if node2relids and not abort.is_set(): #leftovers
-        refcount_futures.append(ex2.submit(refcounts2db, node2relids))
+        refcount_futures.append(ex2.submit(refcounts2db, node2relids, postgres_batch_size))
 
       first_error = None
       for f in as_completed(refcount_futures):
