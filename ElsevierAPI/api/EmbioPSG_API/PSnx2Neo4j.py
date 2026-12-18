@@ -1760,6 +1760,7 @@ class neo4j_nx(GraphDatabase):
     total_nodes = len(wanted) if wanted else 0 # for the progress / time-left message
     write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
     written = [0]
+    samples = [(start, 0)] # (time, nodes written) after every written batch: used for the recent nodes/min
 
     abort = Event() # set at the first disk-full error: no further batches are started
 
@@ -1778,7 +1779,16 @@ class neo4j_nx(GraphDatabase):
       left = elapsed * (total_nodes - done) / done if done < total_nodes else 0
       hours, rest = divmod(int(left), 3600)
       text = (f'{hours} h {rest // 60} min' if hours else (f'{rest // 60} min' if rest >= 60 else f'{rest} s'))
-      return f'{rel_type}: {done:,} of {total_nodes:,} nodes done ({100.0 * done / total_nodes:.1f}%), estimated time left ~ {text}'
+      # speed: overall, and over the last 10 minutes (samples are added after every written batch) to see the effect of changes in workers
+      now = time.time()
+      overall = 60.0 * done / elapsed if elapsed > 0 else 0.0
+      older = [s for s in samples if now - s[0] >= 600]
+      t0, d0 = older[-1] if older else samples[0] # newest sample at least 10 min old, else the start
+      if now - t0 > 60 and len(samples) > 1:
+        speed = f', {overall:,.0f} nodes/min overall, {60.0 * (done - d0) / (now - t0):,.0f} nodes/min over the last {(now - t0) / 60:.0f} min'
+      else:
+        speed = f', {overall:,.0f} nodes/min'
+      return f'{rel_type}: {done:,} of {total_nodes:,} nodes done ({100.0 * done / total_nodes:.1f}%){speed}, estimated time left ~ {text}'
 
     def refcounts2db(node2relids:list[tuple[int,list[int]]],batch_size:int):
       if abort.is_set():
@@ -1808,6 +1818,8 @@ class neo4j_nx(GraphDatabase):
           write_start = time.time()
           self.postgres.write_refcounts(ref_densities, reltype=rel_type)
           written[0] += len(ref_densities)
+          samples.append((time.time(), written[0]))
+          del samples[:-200]
           print(f'Finished writing citation densities for {len(ref_densities)} nodes to Postgres in {execution_time(write_start)} (counting and writing: {execution_time(postgres_start)})', flush=True)
           eta = progress_text()
           print(f'{rel_type}: citation count of {written[0]} nodes updated so far in {execution_time(start)}' + (f' - {eta}' if eta else ''),flush=True) # shown while Neo4j is still running
