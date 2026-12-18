@@ -1805,9 +1805,10 @@ class neo4j_nx(GraphDatabase):
       if ref_densities:
         print(f'Writing citation density for {len(ref_densities)} nodes to Postgres', flush=True)
         with write_lock:
+          write_start = time.time()
           self.postgres.write_refcounts(ref_densities, reltype=rel_type)
           written[0] += len(ref_densities)
-          print(f'Finished writing citation densities for {len(ref_densities)} nodes to Postgres in {execution_time(postgres_start)}', flush=True)
+          print(f'Finished writing citation densities for {len(ref_densities)} nodes to Postgres in {execution_time(write_start)} (counting and writing: {execution_time(postgres_start)})', flush=True)
           eta = progress_text()
           print(f'{rel_type}: citation count of {written[0]} nodes updated so far in {execution_time(start)}' + (f' - {eta}' if eta else ''),flush=True) # shown while Neo4j is still running
       return len(ref_densities)
