@@ -1152,7 +1152,7 @@ class PostgreSQL:
       LEFT JOIN {self.schema}.reference r
         ON r.id = ANY(b.related_ids)
         AND r.source = 'Medscan' -- citation count counts only literature asserted by Medscan
-        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets partial index reference_id_medscan_idx (id) INCLUDE (unique_ref) WHERE source = 'Medscan' answer by an index-only scan
+        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets index reference_id_source_uref_idx (id, source) INCLUDE (unique_ref) WHERE unique_ref IS NOT NULL answer by an index-only scan
       GROUP BY b.node_id, b.related_ids
     '''
 
@@ -1160,6 +1160,13 @@ class PostgreSQL:
     if not relids:
       return refcounts
     with self.read_conn() as conn, conn.cursor() as cur: # own connection per thread: callers run this in parallel
+      # Postgres does not notice that its client is gone while a query runs, so a batch of a stopped or crashed job would keep
+      # reading the disk for hours. With this setting (PostgreSQL 14+) the backend checks the socket every 10 s during the
+      # query and aborts it when the client has disconnected. Older servers do not know the setting: then keep going without it.
+      try:
+        cur.execute("SET client_connection_check_interval = '10s'")
+      except psycopg2.Error:
+        conn.rollback()
       for start in range(0, len(relids), chunk_size):
         batch = [
           {'node_id':node_id, 'related_ids':related_ids}
