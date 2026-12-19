@@ -21,6 +21,8 @@ CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_cita
 CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(): Neo4j relationship property (spelling as requested)
 ENRICHMENT_BATCH_RELATIONS = int(_os.environ.get('ENRICHMENT_BATCH', 20_000)) # relation_citation_enrichment(): relations scored by one Postgres batch (the log of a run showed Postgres scoring is not the slow part)
 ENRICHMENT_WRITE_CHUNK = int(_os.environ.get('ENRICHMENT_WRITE_CHUNK', 20_000)) # relation_citation_enrichment(): relations updated by one Neo4j write transaction
+CONFIDENCE_PROP = 'Assertion confidence' # relation_confidence(): Neo4j relationship property = 100 * empirical p-value of CITATION_ENRICHMENT_PROP among the relations of the type
+CONFIDENCE_TAIL = 'lower' # 'lower': p = share of the relations of the type with a score <= the score of the relation, so the higher the Citation enrichment, the higher the confidence; 'upper' would be the classic p-value (share with a score >= it: the higher the enrichment, the smaller the number)
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -1897,6 +1899,82 @@ class neo4j_nx(GraphDatabase):
 
     print(f"\033[92m{rel_type} citation count updated for: {written[0]} nodes in {execution_time(start)}\033[0m", flush=True)
     return written[0]
+
+
+  def relation_confidence(self, rel_type:str)->tuple[int,int]:
+    '''
+    input:
+      rel_type: relation type (Neo4j relationship type)
+    Reads CITATION_ENRICHMENT_PROP of all relations of rel_type that have it (see relation_citation_enrichment()), builds the
+    distribution of the values and writes to every one of these relations the property CONFIDENCE_PROP =
+    100 * empirical p-value of its score in the distribution, rounded to 2 digits. CONFIDENCE_TAIL tells which tail is meant.
+    output:
+      (relations updated, relations of the type without CITATION_ENRICHMENT_PROP: they get no confidence)
+    '''
+    from array import array
+    from bisect import bisect_left, bisect_right
+    start = time.time()
+    ident = Cypher.ident(rel_type)
+    prop = f'`{CITATION_ENRICHMENT_PROP}`'
+    records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() RETURN count(r) AS c, count(r.{prop}) AS scored', {'request_name': f'{rel_type}_conf_count'})
+    total = records[0]['c'] if records else 0
+    scored_total = records[0]['scored'] if records else 0
+    print(f'{rel_type}: {scored_total} of {total} relations have {CITATION_ENRICHMENT_PROP}', flush=True)
+    if not scored_total:
+      print(f'\033[93m{rel_type}: no relation has {CITATION_ENRICHMENT_PROP} - run Database -> Relation Citation enrichment for {rel_type} first\033[0m', flush=True)
+      return 0, total
+    passes = max(1, -(-scored_total // MAX_RELS_PER_PASS))
+    # the relations are split into passes by abs(NodeID of the source) % passes, like in relation_citation_enrichment()
+    pass_cypher = (f'MATCH (a)-[r:{ident}]->() WHERE r.{prop} IS NOT NULL AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
+                   f'RETURN elementId(r) AS eid, toFloat(r.{prop}) AS v')
+    eids = []
+    values = array('d')
+    for pass_no in range(passes):
+      records,_ = self.run_cypher(pass_cypher, {'passes': passes, 'pass': pass_no, 'request_name': f'{rel_type}_conf_pass_{pass_no+1}_of_{passes}'})
+      for record in records:
+        if record['v'] is None:
+          continue
+        eids.append(record['eid'])
+        values.append(record['v'])
+      records = None
+    n = len(values)
+    if not n:
+      return 0, total
+    distribution = sorted(values)
+    print(f'{rel_type}: distribution of {n:,} {CITATION_ENRICHMENT_PROP} values: min {distribution[0]}, median {distribution[n // 2]}, max {distribution[-1]}', flush=True)
+
+    def confidence(v:float)->float:
+      if CONFIDENCE_TAIL == 'upper':
+        p = (n - bisect_left(distribution, v)) / n # share of relations with a score >= v
+      else:
+        p = bisect_right(distribution, v) / n # share of relations with a score <= v
+      return round(100.0 * p, 2)
+
+    write_cypher = f'UNWIND $rows AS row MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{CONFIDENCE_PROP}` = row.v'
+    written = [0]
+    write_lock = Lock()
+
+    def write_chunk(begin:int):
+      rows = [{'eid': eids[i], 'v': confidence(values[i])} for i in range(begin, min(begin + ENRICHMENT_WRITE_CHUNK, n))]
+      self.write(write_cypher, {'rows': rows, 'request_name': f'{rel_type}_conf_write'})
+      with write_lock:
+        written[0] += len(rows)
+        done = written[0]
+      print(f'{rel_type}: {CONFIDENCE_PROP} written for {done:,} of {n:,} relations ({100.0 * done / n:.1f}%) in {execution_time(start)}', flush=True)
+
+    first_error = None
+    with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelConfidence') as ex:
+      futures = [ex.submit(write_chunk, begin) for begin in range(0, n, ENRICHMENT_WRITE_CHUNK)]
+      for f in as_completed(futures):
+        try:
+          f.result()
+        except Exception as e:
+          first_error = first_error or e
+          print(f'\033[91m{rel_type}: a batch of relations FAILED: {type(e).__name__}: {e}\033[0m', flush=True)
+    if first_error is not None:
+      raise first_error
+    print(f"\033[92m{rel_type} {CONFIDENCE_PROP} written for {written[0]} of {total} relations in {execution_time(start)}\033[0m", flush=True)
+    return written[0], total - n
 
 
   def relation_citation_enrichment(self, rel_type:str, skip_existing:bool=False)->tuple[int,int,int]:
