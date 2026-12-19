@@ -19,7 +19,8 @@ import os as _os
 MAX_IDS_PER_CITATION_BATCH = int(_os.environ.get('CITATION_BATCH_IDS', 100_000)) # node_citation_count(): RelationIDs + NodeIDs sent to Postgres in one query (its sort spills to temp files on disk)
 CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_citation_count(): Postgres queries running at the same time
 CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(): Neo4j relationship property (spelling as requested)
-ENRICHMENT_BATCH_RELATIONS = 10_000 # relation_citation_enrichment(): relations scored by one Postgres batch
+ENRICHMENT_BATCH_RELATIONS = int(_os.environ.get('ENRICHMENT_BATCH', 20_000)) # relation_citation_enrichment(): relations scored by one Postgres batch (the log of a run showed Postgres scoring is not the slow part)
+ENRICHMENT_WRITE_CHUNK = int(_os.environ.get('ENRICHMENT_WRITE_CHUNK', 20_000)) # relation_citation_enrichment(): relations updated by one Neo4j write transaction
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -1898,10 +1899,11 @@ class neo4j_nx(GraphDatabase):
     return written[0]
 
 
-  def relation_citation_enrichment(self, rel_type:str)->tuple[int,int,int]:
+  def relation_citation_enrichment(self, rel_type:str, skip_existing:bool=False)->tuple[int,int,int]:
     '''
     input:
       rel_type: relation type (Neo4j relationship type)
+      skip_existing: if True, relations that already have the property CITATION_ENRICHMENT_PROP are not scored again (an interrupted run continues)
     For every relation of rel_type writes the Neo4j relationship property CITATION_ENRICHMENT_PROP =
       2 * RelationReferenceCount / (Node1CitationDensity + Node2CitationDensity), rounded to 4 digits, where
       RelationReferenceCount = number of distinct unique_ref in the Postgres reference table for the relation's RelationID(s)
@@ -1913,12 +1915,22 @@ class neo4j_nx(GraphDatabase):
     '''
     start = time.time()
     ident = Cypher.ident(rel_type)
+    todo = f' WHERE r.`{CITATION_ENRICHMENT_PROP}` IS NULL' if skip_existing else ''
     records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount'})
-    rel_total = records[0]['c'] if records else 0
+    all_total = records[0]['c'] if records else 0
+    rel_total = all_total
+    if skip_existing:
+      records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->(){todo} RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount_without_score'})
+      rel_total = records[0]['c'] if records else 0
+      print(f'{rel_type}: {all_total - rel_total} of {all_total} relations already have {CITATION_ENRICHMENT_PROP} and are skipped', flush=True)
+      if not rel_total:
+        print(f'\033[92m{rel_type}: nothing to score\033[0m', flush=True)
+        return 0, 0, 0
     passes = max(1, -(-rel_total // MAX_RELS_PER_PASS))
     print(f'{rel_type}: {rel_total} relations to score in {passes} pass(es)', flush=True)
     # the relations are split into passes by abs(NodeID of the source) % passes, like in node_citation_count()
     pass_cypher = (f'MATCH (a)-[r:{ident}]->(b) WHERE a.NodeID IS NOT NULL AND b.NodeID IS NOT NULL AND r.RelationID IS NOT NULL '
+                   + (f'AND r.`{CITATION_ENRICHMENT_PROP}` IS NULL ' if skip_existing else '') +
                    'AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
                    'RETURN elementId(r) AS eid, r.RelationID AS rid, a.NodeID AS a, b.NodeID AS b')
     write_cypher = f'UNWIND $rows AS row MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{CITATION_ENRICHMENT_PROP}` = row.v'
@@ -1937,16 +1949,16 @@ class neo4j_nx(GraphDatabase):
       return (f'{rel_type}: {done:,} of {rel_total:,} relations done ({100.0 * done / rel_total:.1f}%), '
               f'{60.0 * done / elapsed:,.0f} relations/min, estimated time left ~ {text}')
 
-    def score_batch(batch:list[dict])->list[dict[str,float]]:
+    def score_batch(batch:list[dict])->int:
       '''
       input:
         batch: list of relations with keys {'eid': elementId of the relation, 'rid': RelationID, 'a': NodeID of source, 'b': NodeID of target}
       output:
-        list of dicts with keys 'eid' and 'v' (score)
-      Postgres part of one batch of relations (runs in a worker thread): returns [{'eid':..., 'v':...}] to write to Neo4j
+        number of relations written to Neo4j
+      Scores one batch of relations in Postgres and writes the scores to Neo4j (runs in a worker thread: the writes, the slow part, run in parallel)
       '''
       if abort.is_set():
-        return []
+        return 0
       batch_start = time.time()
       try:
         node_ids = {n for row in batch for n in (row['a'], row['b'])}
@@ -1972,7 +1984,13 @@ class neo4j_nx(GraphDatabase):
         stats['zero_sum'] += zero_sum
         stats['done'] += len(batch)
       print(f'Scored {len(scored)} of {len(batch)} relations in {execution_time(batch_start)} [{progress_text()}]', flush=True)
-      return scored
+      for s in range(0, len(scored), ENRICHMENT_WRITE_CHUNK):
+        rows = scored[s:s+ENRICHMENT_WRITE_CHUNK]
+        self.write(write_cypher, {'rows': rows, 'request_name': f'{rel_type}_enrichment_write'})
+        with stats_lock:
+          stats['updated'] += len(rows)
+      print(f'{rel_type}: {stats["updated"]:,} relations updated so far in {execution_time(start)} - {progress_text()}', flush=True)
+      return len(scored)
 
     first_error = None
     with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelCitationEnrichment') as ex:
@@ -1998,18 +2016,13 @@ class neo4j_nx(GraphDatabase):
         if batch:
           futures.append(ex.submit(score_batch, batch))
         records = None
-        for f in as_completed(futures): # Neo4j is written by this thread only, as the batches are finished
+        for f in as_completed(futures):
           try:
-            scored = f.result() # [dict[str,float]] list of scored relations with keys 'eid' and 'v'
+            f.result()
           except Exception as e:
             first_error = first_error or e
             print(f'\033[91m{rel_type}: a batch of relations FAILED: {type(e).__name__}: {e}\033[0m', flush=True)
             continue
-          for s in range(0, len(scored), 5000):
-            rows = scored[s:s+5000]
-            self.write(write_cypher, {'rows': rows, 'request_name': f'{rel_type}_enrichment_write'})
-            stats['updated'] += len(rows)
-          print(f'{rel_type}: {stats["updated"]:,} relations updated so far in {execution_time(start)} - {progress_text()}', flush=True)
     if first_error is not None:
       raise first_error
     print(f"\033[92m{rel_type} {CITATION_ENRICHMENT_PROP} written for {stats['updated']} of {rel_total} relations in {execution_time(start)}\033[0m", flush=True)
