@@ -22,7 +22,7 @@ CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(
 ENRICHMENT_BATCH_RELATIONS = int(_os.environ.get('ENRICHMENT_BATCH', 20_000)) # relation_citation_enrichment(): relations scored by one Postgres batch (the log of a run showed Postgres scoring is not the slow part)
 ENRICHMENT_WRITE_CHUNK = int(_os.environ.get('ENRICHMENT_WRITE_CHUNK', 20_000)) # relation_citation_enrichment(): relations updated by one Neo4j write transaction
 CONFIDENCE_PROP = 'Assertion confidence' # relation_confidence(): Neo4j relationship property = 100 * empirical p-value of CITATION_ENRICHMENT_PROP among the relations of the type
-CONFIDENCE_TAIL = 'lower' # 'lower': p = share of the relations of the type with a score <= the score of the relation, so the higher the Citation enrichment, the higher the confidence; 'upper' would be the classic p-value (share with a score >= it: the higher the enrichment, the smaller the number)
+CONFIDENCE_TAIL = 'lower' # 'lower': p = share of the relations of the type with a score STRICTLY below the score of the relation, so the higher the Citation enrichment, the higher the confidence, and relations with the lowest score (0) get 0; 'upper' would be the classic p-value (share with a score >= it: the higher the enrichment, the smaller the number)
 CONFIDENCE_QUERY_ROWS = int(_os.environ.get('CONFIDENCE_QUERY_ROWS', 500_000)) # relation_confidence(): rows sent to Neo4j in one query (the server splits it into transactions of ENRICHMENT_WRITE_CHUNK rows)
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
@@ -1902,6 +1902,43 @@ class neo4j_nx(GraphDatabase):
     return written[0]
 
 
+  def write_relation_property(self, ident:str, prop:str, rows:list[dict], request_name:str):
+    '''
+    input:
+      ident: relationship type, quoted for Cypher (Cypher.ident())
+      prop: name of the relationship property to set
+      rows: [{'eid': elementId of the relationship, 'v': value}, ...]
+    Sets prop on the relationships. The rows go to Neo4j in ONE query that the server splits into concurrent transactions of
+    ENRICHMENT_WRITE_CHUNK rows (CALL {} IN CONCURRENT TRANSACTIONS, Neo4j 5.21+; written as CALL (row) {} from 5.23, where the other form
+    is deprecated). Older servers get the rows in explicit transactions sent by several threads. The form that works is remembered.
+    '''
+    if not rows:
+      return
+    set_cypher = f'MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{prop}` = row.v'
+    tail = f'IN {CITATION_COUNT_WORKERS} CONCURRENT TRANSACTIONS OF {ENRICHMENT_WRITE_CHUNK} ROWS'
+    forms = [f'UNWIND $rows AS row CALL (row) {{ {set_cypher} }} {tail}', # 5.23+ (variable scope clause)
+             f'UNWIND $rows AS row CALL {{ WITH row {set_cypher} }} {tail}'] # 5.21 and 5.22
+    form = getattr(self, '_concurrent_write_form', 0)
+    while form < len(forms):
+      try:
+        self.run_cypher(forms[form], {'rows': rows, 'request_name': request_name + '_concurrent'}) # auto-commit: CALL IN TRANSACTIONS cannot run inside an explicit transaction
+        self._concurrent_write_form = form
+        return
+      except ClientError as e:
+        if 'SyntaxError' not in str(getattr(e, 'code', '')):
+          raise
+        form += 1
+    if getattr(self, '_concurrent_write_form', 0) < len(forms):
+      print('\033[93mThis Neo4j server does not support CALL IN CONCURRENT TRANSACTIONS (needs 5.21+): writing in batches\033[0m', flush=True)
+    self._concurrent_write_form = len(forms)
+    batched_cypher = f'UNWIND $rows AS row {set_cypher}'
+    with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelPropWrite') as ex:
+      futures = [ex.submit(self.write, batched_cypher, {'rows': rows[b:b+ENRICHMENT_WRITE_CHUNK], 'request_name': request_name})
+                 for b in range(0, len(rows), ENRICHMENT_WRITE_CHUNK)]
+      for fut in as_completed(futures):
+        fut.result()
+
+
   def relation_confidence(self, rel_type:str)->tuple[int,int]:
     '''
     input:
@@ -1913,7 +1950,7 @@ class neo4j_nx(GraphDatabase):
       (relations updated, relations of the type without CITATION_ENRICHMENT_PROP: they get no confidence)
     '''
     from array import array
-    from bisect import bisect_left, bisect_right
+    from bisect import bisect_left
     start = time.time()
     ident = Cypher.ident(rel_type)
     prop = f'`{CITATION_ENRICHMENT_PROP}`'
@@ -1948,37 +1985,13 @@ class neo4j_nx(GraphDatabase):
       if CONFIDENCE_TAIL == 'upper':
         p = (n - bisect_left(distribution, v)) / n # share of relations with a score >= v
       else:
-        p = bisect_right(distribution, v) / n # share of relations with a score <= v
+        p = bisect_left(distribution, v) / n # share of relations with a score < v: relations tied at the bottom (many have 0) get 0, not the share of the ties
       return round(100.0 * p, 2)
 
-    set_cypher = f'MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{CONFIDENCE_PROP}` = row.v'
-    # the server splits one query into concurrent transactions (Neo4j 5.21+): no round trip per batch from this program
-    concurrent_cypher = (f'UNWIND $rows AS row CALL {{ WITH row {set_cypher} }} '
-                         f'IN {CITATION_COUNT_WORKERS} CONCURRENT TRANSACTIONS OF {ENRICHMENT_WRITE_CHUNK} ROWS')
-    batched_cypher = f'UNWIND $rows AS row {set_cypher}' # older servers: explicit transactions of ENRICHMENT_WRITE_CHUNK rows, sent by several threads
-    use_concurrent = True
     written = 0
-
-    def write_batched(rows:list[dict]):
-      with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelConfidence') as ex:
-        futures = [ex.submit(self.write, batched_cypher, {'rows': rows[b:b+ENRICHMENT_WRITE_CHUNK], 'request_name': f'{rel_type}_conf_write'})
-                   for b in range(0, len(rows), ENRICHMENT_WRITE_CHUNK)]
-        for f in as_completed(futures):
-          f.result()
-
     for begin in range(0, n, CONFIDENCE_QUERY_ROWS):
       rows = [{'eid': eids[i], 'v': confidence(values[i])} for i in range(begin, min(begin + CONFIDENCE_QUERY_ROWS, n))]
-      if use_concurrent:
-        try:
-          self.run_cypher(concurrent_cypher, {'rows': rows, 'request_name': f'{rel_type}_conf_write_concurrent'}) # auto-commit: CALL IN TRANSACTIONS cannot run inside an explicit transaction
-        except ClientError as e:
-          if 'SyntaxError' not in str(getattr(e, 'code', '')):
-            raise
-          print(f'\033[93mThis Neo4j server does not support CALL {{}} IN CONCURRENT TRANSACTIONS (needs 5.21+): writing in batches\033[0m', flush=True)
-          use_concurrent = False
-          write_batched(rows)
-      else:
-        write_batched(rows)
+      self.write_relation_property(ident, CONFIDENCE_PROP, rows, f'{rel_type}_conf_write')
       written += len(rows)
       print(f'{rel_type}: {CONFIDENCE_PROP} written for {written:,} of {n:,} relations ({100.0 * written / n:.1f}%) in {execution_time(start)}', flush=True)
     print(f"\033[92m{rel_type} {CONFIDENCE_PROP} written for {written} of {total} relations in {execution_time(start)}\033[0m", flush=True)
@@ -2019,7 +2032,6 @@ class neo4j_nx(GraphDatabase):
                    + (f'AND r.`{CITATION_ENRICHMENT_PROP}` IS NULL ' if skip_existing else '') +
                    'AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
                    'RETURN elementId(r) AS eid, r.RelationID AS rid, a.NodeID AS a, b.NodeID AS b')
-    write_cypher = f'UNWIND $rows AS row MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{CITATION_ENRICHMENT_PROP}` = row.v'
     abort = Event()
     stats = {'updated': 0, 'no_density': 0, 'zero_sum': 0, 'done': 0}
     stats_lock = Lock()
@@ -2035,16 +2047,16 @@ class neo4j_nx(GraphDatabase):
       return (f'{rel_type}: {done:,} of {rel_total:,} relations done ({100.0 * done / rel_total:.1f}%), '
               f'{60.0 * done / elapsed:,.0f} relations/min, estimated time left ~ {text}')
 
-    def score_batch(batch:list[dict])->int:
+    def score_batch(batch:list[dict])->list[dict]:
       '''
       input:
         batch: list of relations with keys {'eid': elementId of the relation, 'rid': RelationID, 'a': NodeID of source, 'b': NodeID of target}
       output:
-        number of relations written to Neo4j
-      Scores one batch of relations in Postgres and writes the scores to Neo4j (runs in a worker thread: the writes, the slow part, run in parallel)
+        [{'eid': ..., 'v': score}, ...] of the relations that got a score
+      Scores one batch of relations in Postgres (runs in a worker thread). The scores are written to Neo4j by the caller, in large concurrent transactions
       '''
       if abort.is_set():
-        return 0
+        return []
       batch_start = time.time()
       try:
         node_ids = {n for row in batch for n in (row['a'], row['b'])}
@@ -2070,13 +2082,15 @@ class neo4j_nx(GraphDatabase):
         stats['zero_sum'] += zero_sum
         stats['done'] += len(batch)
       print(f'Scored {len(scored)} of {len(batch)} relations in {execution_time(batch_start)} [{progress_text()}]', flush=True)
-      for s in range(0, len(scored), ENRICHMENT_WRITE_CHUNK):
-        rows = scored[s:s+ENRICHMENT_WRITE_CHUNK]
-        self.write(write_cypher, {'rows': rows, 'request_name': f'{rel_type}_enrichment_write'})
-        with stats_lock:
-          stats['updated'] += len(rows)
+      return scored
+
+    def flush(buffer:list[dict]):
+      '''writes the scores collected so far to Neo4j (one query, concurrent transactions on the server)'''
+      if not buffer:
+        return
+      self.write_relation_property(ident, CITATION_ENRICHMENT_PROP, buffer, f'{rel_type}_enrichment_write')
+      stats['updated'] += len(buffer)
       print(f'{rel_type}: {stats["updated"]:,} relations updated so far in {execution_time(start)} - {progress_text()}', flush=True)
-      return len(scored)
 
     first_error = None
     with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelCitationEnrichment') as ex:
@@ -2102,13 +2116,18 @@ class neo4j_nx(GraphDatabase):
         if batch:
           futures.append(ex.submit(score_batch, batch))
         records = None
-        for f in as_completed(futures):
+        buffer = []
+        for f in as_completed(futures): # Neo4j is written by this thread, while the workers go on scoring the other batches in Postgres
           try:
-            f.result()
+            buffer += f.result()
           except Exception as e:
             first_error = first_error or e
             print(f'\033[91m{rel_type}: a batch of relations FAILED: {type(e).__name__}: {e}\033[0m', flush=True)
             continue
+          if len(buffer) >= CONFIDENCE_QUERY_ROWS:
+            flush(buffer)
+            buffer = []
+        flush(buffer)
     if first_error is not None:
       raise first_error
     print(f"\033[92m{rel_type} {CITATION_ENRICHMENT_PROP} written for {stats['updated']} of {rel_total} relations in {execution_time(start)}\033[0m", flush=True)
