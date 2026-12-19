@@ -18,6 +18,8 @@ MAX_RELS_PER_PASS = 2_000_000 # node_citation_count(): relationships of one type
 import os as _os
 MAX_IDS_PER_CITATION_BATCH = int(_os.environ.get('CITATION_BATCH_IDS', 100_000)) # node_citation_count(): RelationIDs + NodeIDs sent to Postgres in one query (its sort spills to temp files on disk)
 CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_citation_count(): Postgres queries running at the same time
+CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(): Neo4j relationship property (spelling as requested)
+ENRICHMENT_BATCH_RELATIONS = 10_000 # relation_citation_enrichment(): relations scored by one Postgres batch
 nondirectional_reltype = list(map(str.upper,NONDIRECTIONAL))
 
 POSTGRES2NEO4J_RELPROPS = {'source': 'Source', 
@@ -1745,10 +1747,11 @@ class neo4j_nx(GraphDatabase):
     return updated
 
 
-  def node_citation_count(self,node_ids:list[int], rel_type:str)->int:
+  def node_citation_count(self,node_ids:list[int], rel_type:str, skip_existing:bool=False)->int:
     '''
     input:
       node_ids: NodeIDs of the seed nodes to update. If empty, all nodes that have at least one relation of rel_type are used
+      skip_existing: if True, nodes that already have the Postgres attribute "Citation density (rel_type)" are left out
       rel_type: relation type (Neo4j relationship type)
     For every node counts distinct references (Postgres) of all its rel_type relations and writes the number
     to the node attribute "Citation density (rel_type)" in Postgres.
@@ -1757,6 +1760,14 @@ class neo4j_nx(GraphDatabase):
     '''
     start = time.time()
     wanted = {int(i) for i in node_ids} if node_ids else None # NodeID is stored as text in some nodes: compare as integers
+    if skip_existing and wanted:
+      # nodes that already have "Citation density (rel_type)" (for example from an interrupted run) are not counted again
+      existing = self.postgres.nodes_with_citation_density(wanted, rel_type)
+      wanted -= existing
+      print(f'{rel_type}: {len(existing):,} nodes already have "Citation density ({rel_type})" and are skipped; {len(wanted):,} nodes left to count', flush=True)
+      if not wanted:
+        print(f'\033[92m{rel_type}: nothing to count\033[0m', flush=True)
+        return 0
     total_nodes = len(wanted) if wanted else 0 # for the progress / time-left message
     write_lock = Lock() # writes go through the single self.postgres.db connection: one writer at a time
     written = [0]
@@ -1809,9 +1820,11 @@ class neo4j_nx(GraphDatabase):
       eta = progress_text()
       print(f'Counting citations for {len(node2relids)} nodes ({nrels} RelationIDs) in Postgres...' + (f' [{eta}]' if eta else ''), flush=True)
       ref_densities = dict()
+      total_citations = 0
       for nodeID, refcount, relcount in self.postgres.refcount4relids(node2relids, chunk_size=batch_size):
         ref_densities[nodeID] = f'{refcount}/{relcount}'
-      print(f'Counted citations for {len(ref_densities)} nodes ({nrels} RelationIDs) in {execution_time(postgres_start)}', flush=True)
+        total_citations += refcount
+      print(f'Counted {total_citations} citations for {len(ref_densities)} nodes ({nrels} RelationIDs) in {execution_time(postgres_start)}', flush=True)
       if ref_densities:
         print(f'Writing citation density for {len(ref_densities)} nodes to Postgres', flush=True)
         with write_lock:
@@ -1883,3 +1896,125 @@ class neo4j_nx(GraphDatabase):
 
     print(f"\033[92m{rel_type} citation count updated for: {written[0]} nodes in {execution_time(start)}\033[0m", flush=True)
     return written[0]
+
+
+  def relation_citation_enrichment(self, rel_type:str)->tuple[int,int,int]:
+    '''
+    input:
+      rel_type: relation type (Neo4j relationship type)
+    For every relation of rel_type writes the Neo4j relationship property CITATION_ENRICHMENT_PROP =
+      2 * RelationReferenceCount / (Node1CitationDensity + Node2CitationDensity), rounded to 4 digits, where
+      RelationReferenceCount = number of distinct unique_ref in the Postgres reference table for the relation's RelationID(s)
+      NodeCitationDensity = refcount/relcount from the Postgres node attribute "Citation density (rel_type)"
+        (written by node_citation_count(): run it first)
+    A relation is skipped (property not written) if one of its nodes has no density yet, or if the sum of the two densities is zero.
+    output:
+      (relations updated, relations skipped for a missing node density, relations skipped for zero density sum)
+    '''
+    start = time.time()
+    ident = Cypher.ident(rel_type)
+    records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount'})
+    rel_total = records[0]['c'] if records else 0
+    passes = max(1, -(-rel_total // MAX_RELS_PER_PASS))
+    print(f'{rel_type}: {rel_total} relations to score in {passes} pass(es)', flush=True)
+    # the relations are split into passes by abs(NodeID of the source) % passes, like in node_citation_count()
+    pass_cypher = (f'MATCH (a)-[r:{ident}]->(b) WHERE a.NodeID IS NOT NULL AND b.NodeID IS NOT NULL AND r.RelationID IS NOT NULL '
+                   'AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
+                   'RETURN elementId(r) AS eid, r.RelationID AS rid, a.NodeID AS a, b.NodeID AS b')
+    write_cypher = f'UNWIND $rows AS row MATCH ()-[r:{ident}]->() WHERE elementId(r) = row.eid SET r.`{CITATION_ENRICHMENT_PROP}` = row.v'
+    abort = Event()
+    stats = {'updated': 0, 'no_density': 0, 'zero_sum': 0, 'done': 0}
+    stats_lock = Lock()
+
+    def progress_text() -> str:
+      done = stats['done']
+      elapsed = time.time() - start
+      if not rel_total or done <= 0 or elapsed <= 0:
+        return f'{rel_type}: {done:,} of {rel_total:,} relations done, estimated time left: calculating...'
+      left = int(elapsed * max(rel_total - done, 0) / done)
+      hours, rest = divmod(left, 3600)
+      text = f'{hours} h {rest // 60} min' if hours else (f'{rest // 60} min' if rest >= 60 else f'{rest} s')
+      return (f'{rel_type}: {done:,} of {rel_total:,} relations done ({100.0 * done / rel_total:.1f}%), '
+              f'{60.0 * done / elapsed:,.0f} relations/min, estimated time left ~ {text}')
+
+    def score_batch(batch:list[dict])->list[dict[str,float]]:
+      '''
+      input:
+        batch: list of relations with keys {'eid': elementId of the relation, 'rid': RelationID, 'a': NodeID of source, 'b': NodeID of target}
+      output:
+        list of dicts with keys 'eid' and 'v' (score)
+      Postgres part of one batch of relations (runs in a worker thread): returns [{'eid':..., 'v':...}] to write to Neo4j
+      '''
+      if abort.is_set():
+        return []
+      batch_start = time.time()
+      try:
+        node_ids = {n for row in batch for n in (row['a'], row['b'])}
+        density = self.postgres.citation_densities(node_ids, rel_type) # {nodeID: refcount/relcount}
+        relids = [(pos, row['ids']) for pos, row in enumerate(batch)] # the position in the batch identifies the relation
+        relrefs = {pos: refcount for pos, refcount, _ in self.postgres.refcount4relids(relids, chunk_size=len(relids))}
+      except Exception as e:
+        if type(e).__name__ in ('DiskFull','OutOfMemory') or getattr(e,'pgcode',None) in ('53100','53200'):
+          abort.set()
+        raise
+      scored = []
+      no_density = zero_sum = 0
+      for pos, row in enumerate(batch):
+        d1, d2 = density.get(row['a']), density.get(row['b'])
+        if d1 is None or d2 is None:
+          no_density += 1
+        elif d1 + d2 <= 0:
+          zero_sum += 1
+        else:
+          scored.append({'eid': row['eid'], 'v': round(2.0 * relrefs.get(pos, 0) / (d1 + d2), 4)})
+      with stats_lock:
+        stats['no_density'] += no_density
+        stats['zero_sum'] += zero_sum
+        stats['done'] += len(batch)
+      print(f'Scored {len(scored)} of {len(batch)} relations in {execution_time(batch_start)} [{progress_text()}]', flush=True)
+      return scored
+
+    first_error = None
+    with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelCitationEnrichment') as ex:
+      for pass_no in range(passes):
+        if abort.is_set():
+          break
+        records,_ = self.run_cypher(pass_cypher, {'passes': passes, 'pass': pass_no, 'request_name': f'{rel_type}_enrichment_pass_{pass_no+1}_of_{passes}'})
+        batch = []
+        futures = []
+        for record in records:
+          ids = []
+          for rid in (record['rid'] if isinstance(record['rid'],list) else [record['rid']]): # RelationID is a list in merged relations
+            ids += rid if isinstance(rid,list) else [rid]
+          
+          try: #constructing the batch entry for this relation for score_batch(batch)
+            batch.append({'eid': record['eid'], 'ids': list({int(i) for i in ids}), 'a': int(record['a']), 'b': int(record['b'])})
+          except (TypeError, ValueError):
+            print(f'{rel_type}: failed to construct batch entry for relation with element ID {record["eid"]}', flush=True)
+            continue # RelationID or NodeID is not a number
+          if len(batch) >= ENRICHMENT_BATCH_RELATIONS:
+            futures.append(ex.submit(score_batch, batch))
+            batch = []
+        if batch:
+          futures.append(ex.submit(score_batch, batch))
+        records = None
+        for f in as_completed(futures): # Neo4j is written by this thread only, as the batches are finished
+          try:
+            scored = f.result() # [dict[str,float]] list of scored relations with keys 'eid' and 'v'
+          except Exception as e:
+            first_error = first_error or e
+            print(f'\033[91m{rel_type}: a batch of relations FAILED: {type(e).__name__}: {e}\033[0m', flush=True)
+            continue
+          for s in range(0, len(scored), 5000):
+            rows = scored[s:s+5000]
+            self.write(write_cypher, {'rows': rows, 'request_name': f'{rel_type}_enrichment_write'})
+            stats['updated'] += len(rows)
+          print(f'{rel_type}: {stats["updated"]:,} relations updated so far in {execution_time(start)} - {progress_text()}', flush=True)
+    if first_error is not None:
+      raise first_error
+    print(f"\033[92m{rel_type} {CITATION_ENRICHMENT_PROP} written for {stats['updated']} of {rel_total} relations in {execution_time(start)}\033[0m", flush=True)
+    if stats['no_density']:
+      print(f"\033[93m{rel_type}: {stats['no_density']} relations skipped: a node has no 'Citation density ({rel_type})' - run Database -> Node citation count for {rel_type} first\033[0m", flush=True)
+    if stats['zero_sum']:
+      print(f"{rel_type}: {stats['zero_sum']} relations skipped: both nodes have citation density 0", flush=True)
+    return stats['updated'], stats['no_density'], stats['zero_sum']
