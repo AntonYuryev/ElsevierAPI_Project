@@ -1072,8 +1072,7 @@ class PostgreSQL:
                     COUNT(r.unique_id) FILTER (WHERE r.msrc IS NOT NULL)::bigint AS sentcount,
                     
                     -- Calculates refcount across ALL rows matched to b.id
-                    COUNT(DISTINCT COALESCE(
-                        r.doi, r.pmid, r.pii, r.embase, r.pui, r.title
+                    COUNT(DISTINCT unique_ref
                       ))::bigint AS refcount
                   FROM BatchInput b
                   --- LEFT JOIN must be used in the query to retain batches with sentnum = 0 when sign is !=
@@ -1145,15 +1144,18 @@ class PostgreSQL:
         SELECT * FROM jsonb_to_recordset(%s::jsonb)
         AS input(node_id bigint, related_ids bigint[])
       )
-      SELECT b.node_id,
-        COUNT(DISTINCT r.unique_ref)::bigint AS refcount,
-        MAX(cardinality(b.related_ids)) AS relcount
+      SELECT b.node_id, c.refcount, cardinality(b.related_ids) AS relcount
       FROM BatchInput b
-      LEFT JOIN {self.schema}.reference r
-        ON r.id = ANY(b.related_ids)
-        AND r.source = 'Medscan' -- citation count counts only literature asserted by Medscan
-        AND r.unique_ref IS NOT NULL -- with COUNT(DISTINCT r.unique_ref) lets index reference_id_source_uref_idx (id, source) INCLUDE (unique_ref) WHERE unique_ref IS NOT NULL answer by an index-only scan
-      GROUP BY b.node_id, b.related_ids
+      CROSS JOIN LATERAL (
+        SELECT COUNT(DISTINCT r.unique_ref)::bigint AS refcount -- always one row: 0 for a node without references
+        FROM {self.schema}.reference r
+        WHERE r.id = ANY(b.related_ids)
+          AND r.source = 'Medscan' -- citation count counts only literature asserted by Medscan
+          AND r.unique_ref IS NOT NULL -- lets index reference_id_source_uref_idx (id, source) INCLUDE (unique_ref) WHERE unique_ref IS NOT NULL answer by an index-only scan
+      ) c
+      -- The count is made inside the subquery so that only unique_ref reaches the sort of COUNT(DISTINCT). With related_ids used after the
+      -- join (MAX(cardinality(b.related_ids)) or GROUP BY b.related_ids) every joined row carried a copy of the whole array: tens of KB per
+      -- row, so batches of nodes with many relations sorted gigabytes in temp files and took hours.
     '''
 
     refcounts = {}
@@ -1174,6 +1176,52 @@ class PostgreSQL:
         ]
         cur.execute(sql, (Json(batch),))
         yield from cur.fetchall()
+
+
+  def nodes_with_citation_density(self, node_ids, reltype:str, chunk_size=50000)->set[int]:
+    '''
+    output:
+      the subset of node_ids (int) that already have the attribute "Citation density (reltype)" in the attr table
+      (looked up by the deterministic attr id, as in write_refcounts())
+    '''
+    attrName = f'Citation density ({reltype})'
+    attrid2node = {self.__class__.attr_id(node_id, attrName): node_id for node_id in node_ids}
+    attr_ids = list(attrid2node)
+    sql = f'SELECT id FROM {self.schema}.attr WHERE id = ANY(%s)'
+    found = set()
+    with self.read_conn() as conn, conn.cursor() as cur:
+      for start in range(0, len(attr_ids), chunk_size):
+        cur.execute(sql, (attr_ids[start:start+chunk_size],))
+        found.update(attrid2node[row[0]] for row in cur.fetchall())
+    return found
+
+
+  def citation_densities(self, node_ids:list[int], reltype:str)->dict[int,float]:
+    '''
+    input:
+      node_ids: NodeIDs (int)
+      reltype: relation type
+    output:
+      {nodeID: citation density = refcount/relcount} from the node attribute "Citation density (reltype)" written by write_refcounts().
+      Nodes without the attribute (or with relcount 0) are not in the result.
+    The attr row of a node has the deterministic id attr_id(nodeID, attrName), exactly as in write_refcounts(): it is read by its primary key.
+    '''
+    attrName = f'Citation density ({reltype})'
+    attrid2node = {self.__class__.attr_id(node_id, attrName): node_id for node_id in node_ids}
+    if not attrid2node:
+      return {}
+    sql = f'SELECT id, value FROM {self.schema}.attr WHERE id = ANY(%s)'
+    densities = {}
+    with self.read_conn() as conn, conn.cursor() as cur:
+      cur.execute(sql, (list(attrid2node),))
+      for attr_id, value in cur.fetchall():
+        try:
+          refcount, relcount = str(value).split('/')
+          if int(relcount) > 0:
+            densities[attrid2node[attr_id]] = int(refcount) / int(relcount)
+        except (ValueError, KeyError):
+          continue # not in the format refcount/relcount
+    return densities
 
 
   def add_node_attr(self, node_id:int, attrName:str, value):
