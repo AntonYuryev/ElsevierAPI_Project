@@ -21,6 +21,8 @@ CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_cita
 CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(): Neo4j relationship property (spelling as requested)
 ENRICHMENT_BATCH_RELATIONS = int(_os.environ.get('ENRICHMENT_BATCH', 20_000)) # relation_citation_enrichment(): relations scored by one Postgres batch (the log of a run showed Postgres scoring is not the slow part)
 ENRICHMENT_WRITE_CHUNK = int(_os.environ.get('ENRICHMENT_WRITE_CHUNK', 20_000)) # relation_citation_enrichment(): relations updated by one Neo4j write transaction
+# Cypher condition (on the relationship r) that is true for relations with Medscan among their Source values (Source is a string or a list)
+MEDSCAN_SOURCE_CYPHER = "any(s IN CASE WHEN r.Source IS :: LIST<ANY> THEN r.Source ELSE [r.Source] END WHERE toLower(toString(s)) CONTAINS 'medscan')"
 CONFIDENCE_PROP = 'Assertion confidence' # relation_confidence(): Neo4j relationship property = 100 * empirical p-value of CITATION_ENRICHMENT_PROP among the relations of the type
 CONFIDENCE_TAIL = 'lower' # 'lower': p = share of the relations of the type with a score STRICTLY below the score of the relation, so the higher the Citation enrichment, the higher the confidence, and relations with the lowest score (0) get 0; 'upper' would be the classic p-value (share with a score >= it: the higher the enrichment, the smaller the number)
 CONFIDENCE_QUERY_ROWS = int(_os.environ.get('CONFIDENCE_QUERY_ROWS', 500_000)) # relation_confidence(): rows sent to Neo4j in one query (the server splits it into transactions of ENRICHMENT_WRITE_CHUNK rows)
@@ -2015,21 +2017,22 @@ class neo4j_nx(GraphDatabase):
     '''
     start = time.time()
     ident = Cypher.ident(rel_type)
-    todo = f' WHERE r.`{CITATION_ENRICHMENT_PROP}` IS NULL' if skip_existing else ''
-    records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount'})
+    todo = f' AND r.`{CITATION_ENRICHMENT_PROP}` IS NULL' if skip_existing else ''
+    # only relations with source Medscan are scored
+    records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() WHERE {MEDSCAN_SOURCE_CYPHER} RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount'})
     all_total = records[0]['c'] if records else 0
     rel_total = all_total
     if skip_existing:
-      records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->(){todo} RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount_without_score'})
+      records,_ = self.run_cypher(f'MATCH ()-[r:{ident}]->() WHERE {MEDSCAN_SOURCE_CYPHER}{todo} RETURN count(r) AS c', {'request_name': f'{rel_type}_relcount_without_score'})
       rel_total = records[0]['c'] if records else 0
-      print(f'{rel_type}: {all_total - rel_total} of {all_total} relations already have {CITATION_ENRICHMENT_PROP} and are skipped', flush=True)
+      print(f'{rel_type}: {all_total - rel_total} of {all_total} relations already have {CITATION_ENRICHMENT_PROP} and are skipped (relations with Medscan in Source only)', flush=True)
       if not rel_total:
         print(f'\033[92m{rel_type}: nothing to score\033[0m', flush=True)
         return 0, 0, 0
     passes = max(1, -(-rel_total // MAX_RELS_PER_PASS))
     print(f'{rel_type}: {rel_total} relations to score in {passes} pass(es)', flush=True)
     # the relations are split into passes by abs(NodeID of the source) % passes, like in node_citation_count()
-    pass_cypher = (f'MATCH (a)-[r:{ident}]->(b) WHERE a.NodeID IS NOT NULL AND b.NodeID IS NOT NULL AND r.RelationID IS NOT NULL '
+    pass_cypher = (f'MATCH (a)-[r:{ident}]->(b) WHERE {MEDSCAN_SOURCE_CYPHER} AND a.NodeID IS NOT NULL AND b.NodeID IS NOT NULL AND r.RelationID IS NOT NULL '
                    + (f'AND r.`{CITATION_ENRICHMENT_PROP}` IS NULL ' if skip_existing else '') +
                    'AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
                    'RETURN elementId(r) AS eid, r.RelationID AS rid, a.NodeID AS a, b.NodeID AS b')
