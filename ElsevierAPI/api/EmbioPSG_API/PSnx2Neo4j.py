@@ -2008,7 +2008,8 @@ class neo4j_nx(GraphDatabase):
       RelationReferenceCount = number of distinct unique_ref in the Postgres reference table for the relation's RelationID(s)
       NodeCitationDensity = refcount/relcount from the Postgres node attribute "Citation density (rel_type)"
         (written by node_citation_count(): run it first)
-    A relation is skipped (property not written) if one of its nodes has no density yet, or if the sum of the two densities is zero.
+    A relation is skipped (property not written) if one of its nodes has no density yet, if the sum of the two densities is zero, or if it has no
+    Medscan reference: only relations with source 'Medscan' are scored.
     output:
       (relations updated, relations skipped for a missing node density, relations skipped for zero density sum)
     '''
@@ -2033,7 +2034,7 @@ class neo4j_nx(GraphDatabase):
                    'AND coalesce(abs(toInteger(a.NodeID)) % $passes, 0) = $pass '
                    'RETURN elementId(r) AS eid, r.RelationID AS rid, a.NodeID AS a, b.NodeID AS b')
     abort = Event()
-    stats = {'updated': 0, 'no_density': 0, 'zero_sum': 0, 'done': 0}
+    stats = {'updated': 0, 'no_density': 0, 'zero_sum': 0, 'no_medscan': 0, 'cleared': 0, 'done': 0}
     stats_lock = Lock()
 
     def progress_text() -> str:
@@ -2052,7 +2053,8 @@ class neo4j_nx(GraphDatabase):
       input:
         batch: list of relations with keys {'eid': elementId of the relation, 'rid': RelationID, 'a': NodeID of source, 'b': NodeID of target}
       output:
-        [{'eid': ..., 'v': score}, ...] of the relations that got a score
+        [{'eid': ..., 'v': score}, ...] of the relations that got a score. A relation without a Medscan reference is not scored: with refresh (not skip_existing)
+        it comes back with 'v': None, which removes a score (and confidence) an earlier run may have written for it
       Scores one batch of relations in Postgres (runs in a worker thread). The scores are written to Neo4j by the caller, in large concurrent transactions
       '''
       if abort.is_set():
@@ -2068,20 +2070,25 @@ class neo4j_nx(GraphDatabase):
           abort.set()
         raise
       scored = []
-      no_density = zero_sum = 0
+      no_density = zero_sum = no_medscan = 0
       for pos, row in enumerate(batch):
         d1, d2 = density.get(row['a']), density.get(row['b'])
         if d1 is None or d2 is None:
           no_density += 1
         elif d1 + d2 <= 0:
           zero_sum += 1
+        elif not relrefs.get(pos, 0): # no Medscan reference (refcount4relids counts source='Medscan' only): the relation is not scored
+          no_medscan += 1
+          if not skip_existing:
+            scored.append({'eid': row['eid'], 'v': None})
         else:
           scored.append({'eid': row['eid'], 'v': round(2.0 * relrefs.get(pos, 0) / (d1 + d2), 4)})
       with stats_lock:
         stats['no_density'] += no_density
         stats['zero_sum'] += zero_sum
+        stats['no_medscan'] += no_medscan
         stats['done'] += len(batch)
-      print(f'Scored {len(scored)} of {len(batch)} relations in {execution_time(batch_start)} [{progress_text()}]', flush=True)
+      print(f'Scored {sum(1 for x in scored if x["v"] is not None)} of {len(batch)} relations in {execution_time(batch_start)} [{progress_text()}]', flush=True)
       return scored
 
     def flush(buffer:list[dict]):
@@ -2089,7 +2096,11 @@ class neo4j_nx(GraphDatabase):
       if not buffer:
         return
       self.write_relation_property(ident, CITATION_ENRICHMENT_PROP, buffer, f'{rel_type}_enrichment_write')
-      stats['updated'] += len(buffer)
+      cleared = [x for x in buffer if x['v'] is None]
+      if cleared: # relations without a Medscan reference: drop the confidence that was derived from an old score too
+        self.write_relation_property(ident, CONFIDENCE_PROP, cleared, f'{rel_type}_conf_clear')
+      stats['cleared'] += len(cleared)
+      stats['updated'] += len(buffer) - len(cleared)
       print(f'{rel_type}: {stats["updated"]:,} relations updated so far in {execution_time(start)} - {progress_text()}', flush=True)
 
     first_error = None
@@ -2135,4 +2146,6 @@ class neo4j_nx(GraphDatabase):
       print(f"\033[93m{rel_type}: {stats['no_density']} relations skipped: a node has no 'Citation density ({rel_type})' - run Database -> Node citation count for {rel_type} first\033[0m", flush=True)
     if stats['zero_sum']:
       print(f"{rel_type}: {stats['zero_sum']} relations skipped: both nodes have citation density 0", flush=True)
+    if stats['no_medscan']:
+      print(f"{rel_type}: {stats['no_medscan']} relations skipped: no Medscan reference (only relations with source Medscan are scored)" + (f"; {stats['cleared']} old scores removed" if stats['cleared'] else ''), flush=True)
     return stats['updated'], stats['no_density'], stats['zero_sum']
