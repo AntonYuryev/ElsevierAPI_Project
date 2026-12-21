@@ -1690,6 +1690,60 @@ class neo4j_nx(GraphDatabase):
     if update_props:
       print(f"Total relations with updated properties from Postgres references: {total_props_updated}")
 
+  def update_bibliometric_credibility(self, prop:str='Bibliometric credibility'):
+    '''
+    Annotates the Neo4j relations with the property "Bibliometric credibility" taken from the Postgres column scopus_data.relation_score.
+    The distinct (RelationID, relation_score) pairs come from joining reference and scopus_data (reference.unique_id = scopus_data.reference_id),
+    Neo4j relations are matched by RelationID = reference.id (a relation merged by Database->Curate has a list of ids: the scores of all of them are used).
+    relation_score is the same for all references of one RelationID; a relation merged by Database->Curate has several RelationIDs and gets the
+    maximum score of them. The value is always one number, replaced and not appended to,
+    so running this again after the scores changed gives the new scores. Relations that already hold the right value are not written.
+    Relations without a score in Postgres are left as they are.
+    '''
+    if not self.postgres.has_scopus_score():
+      print(f'\033[91mThe Postgres schema {self.postgres.schema} has no table scopus_data with the column relation_score: nothing to do\033[0m',flush=True)
+      return
+    self.ensure_relationid_indexes(RESNET_REL_TYPES)
+    total_with_score = 0
+    total_updated = 0
+    for reltype in RESNET_REL_TYPES:
+      print(f"\nAnnotating {reltype} relations with {prop}",flush=True)
+      current = {}
+      with self.session() as s:
+        for rec in s.run(f'MATCH ()-[r:{reltype}]->() RETURN r.RelationID AS id, r.`{prop}` AS cur'):
+          rid = rec['id']
+          if rid is None:
+            continue
+          current[tuple(rid) if isinstance(rid,list) else (rid,)] = rec['cur']
+      if not current:
+        continue
+      scores = self.postgres.select_relation_scores([list(ids) for ids in current])
+      total_with_score += len(scores)
+      rows = []
+      for ids,score in scores.items():
+        if current.get(ids) == score: # a list left by an earlier version is not equal, so it is replaced
+          continue # already up to date
+        rows.append({'id': ids[0] if len(ids) == 1 else list(ids), 'val': score})
+      print(f'{reltype}: {len(scores)} of {len(current)} relations have a score in Postgres, {len(scores)-len(rows)} are up to date, {len(rows)} to update',flush=True)
+      del current, scores
+      if not rows:
+        continue
+      cypher = f'''UNWIND $rows AS row
+                  MATCH ()-[r:{reltype}]->()
+                  WHERE r.RelationID = row.id
+                  SET r.`{prop}` = row.val
+                  RETURN count(r) AS updated'''
+      type_updated = 0
+      with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='BibCredWrite') as ex:
+        futures = [ex.submit(self.write, cypher, {'rows': rows[b:b+ENRICHMENT_WRITE_CHUNK], 'request_name': f'{reltype}_{b}_bibcred'})
+                   for b in range(0, len(rows), ENRICHMENT_WRITE_CHUNK)]
+        for fut in as_completed(futures):
+          records, _ = fut.result()
+          type_updated += records[0]['updated'] if records else 0
+          print(f'{reltype}: {prop} written to {type_updated} of {len(rows)} relations',flush=True)
+      total_updated += type_updated
+    print(f'Finished: {total_with_score} relations have a score in Postgres, {prop} written to {total_updated} relations')
+
   def _update_relprops(self, reltype:str, relids:list)->int:
     '''
     Copies the relation properties of POSTGRES2NEO4J_RELPROPS (except the RelationID) from the Postgres references of
