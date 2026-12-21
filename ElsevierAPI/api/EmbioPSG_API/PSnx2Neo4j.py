@@ -1873,7 +1873,8 @@ class neo4j_nx(GraphDatabase):
           relation_ids = []
           for rid in record['relation_ids']: # RelationID is a list in merged relations
             relation_ids += rid if isinstance(rid,list) else [rid]
-          relation_ids = list(set(relation_ids))
+          # merged relations hold their RelationIDs as a list of TEXT: convert to int, so that '123' and 123 are one id and Postgres gets bigint
+          relation_ids = list({int(i) for i in relation_ids if i is not None and str(i).lstrip('-').isdigit()})
           cost = len(relation_ids) + 1 # +1 accounts for the nodeID itself
           # a batch is closed before it would exceed the budget; a node with more RelationIDs than the budget gets a batch of its own
           if node2relids and batch_cost + cost > MAX_IDS_PER_CITATION_BATCH: #keeps temp disk space memory down
