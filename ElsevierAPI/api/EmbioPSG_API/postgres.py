@@ -1072,8 +1072,7 @@ class PostgreSQL:
                     COUNT(r.unique_id) FILTER (WHERE r.msrc IS NOT NULL)::bigint AS sentcount,
                     
                     -- Calculates refcount across ALL rows matched to b.id
-                    COUNT(DISTINCT unique_ref
-                      ))::bigint AS refcount
+                    COUNT(DISTINCT r.unique_ref)::bigint AS refcount
                   FROM BatchInput b
                   --- LEFT JOIN must be used in the query to retain batches with sentnum = 0 when sign is !=
                   LEFT JOIN {self.schema}.reference r 
