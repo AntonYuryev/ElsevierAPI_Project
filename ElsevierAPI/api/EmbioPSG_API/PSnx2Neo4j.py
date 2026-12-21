@@ -1734,9 +1734,9 @@ class neo4j_nx(GraphDatabase):
                        WITH r, row, before, old, [v IN coalesce(row.vals.{q}, []) WHERE NOT v IN old] AS fresh
                        SET r.{q} = CASE WHEN size(fresh) = 0 THEN
                                           CASE WHEN r.{q} IS NOT NULL AND valueType(r.{q}) STARTS WITH 'LIST'
-                                               THEN apoc.coll.sort(apoc.coll.toSet(r.{q})) ELSE r.{q} END
+                                               THEN coll.sort(coll.distinct(r.{q})) ELSE r.{q} END
                                         WHEN size(old) + size(fresh) = 1 THEN fresh[0]
-                                        ELSE apoc.coll.sort(apoc.coll.toSet(old + fresh)) END''')
+                                        ELSE coll.sort(coll.distinct(old + fresh)) END''')
     update_cypher = f'''UNWIND $rows AS row
                         MATCH ()-[r:{reltype}]->()
                         WHERE r.RelationID = row.id
