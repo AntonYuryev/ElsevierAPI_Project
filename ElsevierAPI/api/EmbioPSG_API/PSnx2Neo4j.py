@@ -1720,10 +1720,40 @@ class neo4j_nx(GraphDatabase):
       print(f'No {reltype} relations have property values in Postgres references')
       return 0
 
+    # Skip the relations that are already up to date: one scan of the current values (cheap, like the sentence count read)
+    # replaces a write query that MATCHes every relation by RelationID just to find that nothing changes.
+    # A relation needs the update if Postgres has a value it does not hold yet, or if one of its list values has duplicates.
+    prop_names = [col2prop[c] for c in columns]
+    scan = f'MATCH ()-[r:{reltype}]->() RETURN r.RelationID AS id, ' + ', '.join(f'r.`{p}` AS `{p}`' for p in prop_names)
+    with self.session() as s:
+      current = {}
+      for rec in s.run(scan):
+        rid = rec['id']
+        if rid is None:
+          continue
+        current[tuple(rid) if isinstance(rid,list) else (rid,)] = rec
+
+    def is_up_to_date(ids:tuple, props:dict)->bool:
+      rec = current.get(ids)
+      if rec is None:
+        return False # let the write query decide (e.g. the RelationID is stored in another form)
+      for c,values in props.items():
+        old = rec[col2prop[c]]
+        old = [] if old is None else (old if isinstance(old,list) else [old])
+        if any(v not in old for v in values) or len(set(old)) != len(old):
+          return False
+      return True
+
     rows = []
     for ids, props in pg_props.items():
+      if is_up_to_date(tuple(ids), props):
+        continue
       rows.append({'id': ids[0] if len(ids) == 1 else list(ids),
                    'vals': {col2prop[c]:values for c,values in props.items()}})
+    print(f'{reltype}: {len(pg_props)-len(rows)} of {len(pg_props)} relations with Postgres property values are up to date, {len(rows)} to update',flush=True)
+    if not rows:
+      return 0
+    del current
 
     # one WITH/SET pair per property: old value -> list, new values not yet present, single string if only one value results
     parts = []
