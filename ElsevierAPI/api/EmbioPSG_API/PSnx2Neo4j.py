@@ -48,6 +48,7 @@ class neo4j_nx(GraphDatabase):
   def __init__(self, APIconfig:dict={},**kwargs):
     '''
     required kwargs: uriNeo4j, userNeo4j, password, database
+    optional kwargs: notifications_min_severity, connect_postgres (default True)
     '''
     if not APIconfig:
       APIconfig = load_api_config()
@@ -63,7 +64,8 @@ class neo4j_nx(GraphDatabase):
                                      auth=(self.user, self.password),
                                      notifications_min_severity=verbosity
                                      )
-    self.postgres = PostgreSQL(APIconfig)
+    # connect_postgres=False: for Neo4j-only jobs (e.g. relation confidence); self.postgres is then None
+    self.postgres = PostgreSQL(APIconfig) if kwargs.get('connect_postgres',True) else None
     atexit.register(self.close)
 
 
