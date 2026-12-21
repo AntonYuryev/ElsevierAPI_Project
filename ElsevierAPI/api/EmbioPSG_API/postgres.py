@@ -1043,6 +1043,67 @@ class PostgreSQL:
     return result
 
 
+  def has_scopus_score(self)->bool:
+    '''True if the schema has the table scopus_data with the column relation_score'''
+    with closing(psycopg2.connect(**self.conn_params)) as conn:
+      with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'scopus_data' AND column_name = 'relation_score'",
+                    (self.schema,))
+        return cur.fetchone() is not None
+
+
+  def select_relation_scores(self, relids:list[list[int]|int], chunk_size=20000, attempts=3)->dict[tuple[int,...],float]:
+    '''
+    input:
+      relids - RelationID of Neo4j relations: an integer or a list of integers (relations merged by Database->Curate have a list)
+    output:
+      {tuple(relation ids): max(scopus_data.relation_score)}; relations without a score are not in the result.
+    relation_score is the same for all references of one RelationID, so a relation with one id has one score; a relation merged by
+    Database->Curate has several ids and gets the maximum over all of them.
+    The pairs (RelationID, relation_score) come from
+      SELECT reference.id, scopus_data.relation_score FROM reference, scopus_data WHERE reference.unique_id = scopus_data.reference_id
+    restricted to the ids asked for and made distinct.
+    '''
+    if chunk_size <= 0 or attempts <= 0:
+      raise ValueError('chunk_size and attempts must be positive')
+    total = len(relids)
+    if not total:
+      return {}
+    sql = f'''WITH BatchInput AS (
+                SELECT * FROM jsonb_to_recordset(%s::jsonb) AS input(id bigint[])
+              )
+              SELECT b.id AS id, max(s.relation_score) AS score
+              FROM BatchInput b
+              JOIN {self.schema}.reference r ON r.id = ANY(b.id)
+              JOIN {self.schema}.scopus_data s ON r.unique_id = s.reference_id
+              WHERE s.relation_score IS NOT NULL
+              GROUP BY b.id'''
+
+    def fetch_chunk(start:int):
+      batch = [{'id': i if isinstance(i,list) else [i]} for i in relids[start:start+chunk_size]]
+      for attempt in range(attempts):
+        try:
+          with closing(psycopg2.connect(**self.conn_params)) as conn:
+            with conn:
+              with conn.cursor() as cur:
+                cur.execute(sql, (Json(batch),))
+                return cur.fetchall()
+        except psycopg2.Error as e:
+          print(f'Error fetching relation scores from Postgres for relations {start}-{start+len(batch)} (attempt {attempt+1}): {e}')
+          if attempt + 1 == attempts:
+            raise
+          sleep(2**attempt)
+
+    result = {}
+    with ThreadPoolExecutor(max_workers=10, thread_name_prefix='RelScoreRetriever') as executor:
+      for index, rows in enumerate(executor.map(fetch_chunk, range(0, total, chunk_size)), start=1):
+        for row in rows:
+          if row[1] is not None:
+            result[tuple(row[0])] = float(row[1])
+        print(f'Retrieved scores of {min(index*chunk_size, total)} out of {total} relations from Postgres', flush=True)
+    return result
+
+
   def select_refcounts(self, relid_sentnums:list[tuple[list[int] | int,int]],
                        chunk_size=30000, attempts=3, only_greater=True)->list[tuple[list[int],int,int]]:
     '''
