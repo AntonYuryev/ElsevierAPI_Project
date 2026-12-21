@@ -1080,7 +1080,12 @@ class PostgreSQL:
                   GROUP BY
                     b.id,
                     b.sentnum
-                  HAVING COUNT(r.unique_id) FILTER (WHERE r.msrc IS NOT NULL) {sign} b.sentnum'''
+                  -- b.sentnum is max(RelationNumberOfSentences, RelationNumberOfReferences) of the Neo4j relation, so it is compared with
+                  -- the same max of the Postgres counts. Comparing it with the sentence count alone flags forever the relations whose
+                  -- references outnumber their sentences (references without msrc): the update stores refs > sentences, and the next run
+                  -- reads max = refs, which differs from the sentence count again.
+                  HAVING GREATEST(COUNT(r.unique_id) FILTER (WHERE r.msrc IS NOT NULL),
+                                  COUNT(DISTINCT r.unique_ref)) {sign} b.sentnum'''
 
     if chunk_size <= 0 or attempts <= 0:
       raise ValueError('chunk_size and attempts must be positive')
