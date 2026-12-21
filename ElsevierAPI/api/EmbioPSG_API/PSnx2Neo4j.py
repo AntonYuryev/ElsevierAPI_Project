@@ -20,6 +20,7 @@ MAX_IDS_PER_CITATION_BATCH = int(_os.environ.get('CITATION_BATCH_IDS', 100_000))
 CITATION_COUNT_WORKERS = int(_os.environ.get('CITATION_WORKERS', 2)) # node_citation_count(): Postgres queries running at the same time
 CITATION_ENRICHMENT_PROP = 'CitationEnrichement' # relation_citation_enrichment(): Neo4j relationship property (spelling as requested)
 ENRICHMENT_BATCH_RELATIONS = int(_os.environ.get('ENRICHMENT_BATCH', 20_000)) # relation_citation_enrichment(): relations scored by one Postgres batch (the log of a run showed Postgres scoring is not the slow part)
+RELPROPS_QUERY_ROWS = int(_os.environ.get('RELPROPS_QUERY_ROWS', 200_000)) # _update_relprops(): rows sent to Neo4j by one query (the server splits them into concurrent transactions)
 ENRICHMENT_WRITE_CHUNK = int(_os.environ.get('ENRICHMENT_WRITE_CHUNK', 20_000)) # relation_citation_enrichment(): relations updated by one Neo4j write transaction
 # Cypher condition (on the relationship r) that is true for relations with Medscan among their Source values (Source is a string or a list)
 MEDSCAN_SOURCE_CYPHER = "any(s IN CASE WHEN r.Source IS :: LIST<ANY> THEN r.Source ELSE [r.Source] END WHERE toLower(toString(s)) CONTAINS 'medscan')"
@@ -1687,7 +1688,7 @@ class neo4j_nx(GraphDatabase):
     if update_props:
       print(f"Total relations with updated properties from Postgres references: {total_props_updated}")
 
-  def _update_relprops(self, reltype:str, relids:list, update_batch_size=5000)->int:
+  def _update_relprops(self, reltype:str, relids:list)->int:
     '''
     Copies the relation properties of POSTGRES2NEO4J_RELPROPS (except the RelationID) from the Postgres references of
     the relations of type reltype to the Neo4j relations (matched by RelationID = reference.id). All of them are string properties:
@@ -1737,18 +1738,44 @@ class neo4j_nx(GraphDatabase):
                                                THEN coll.sort(coll.distinct(r.{q})) ELSE r.{q} END
                                         WHEN size(old) + size(fresh) = 1 THEN fresh[0]
                                         ELSE coll.sort(coll.distinct(old + fresh)) END''')
-    update_cypher = f'''UNWIND $rows AS row
-                        MATCH ()-[r:{reltype}]->()
+    body = f'''MATCH ()-[r:{reltype}]->()
                         WHERE r.RelationID = row.id
                         WITH r, row, properties(r) AS before
                         {chr(10).join(parts)}
                         WITH r, before, properties(r) AS after
-                        RETURN count(CASE WHEN before <> after THEN 1 END) AS updated'''
+                        RETURN CASE WHEN before <> after THEN 1 ELSE 0 END AS changed'''
+    # the rows go to Neo4j in a few big queries; the server splits each into concurrent transactions of ENRICHMENT_WRITE_CHUNK rows
+    # (CALL {} IN CONCURRENT TRANSACTIONS, Neo4j 5.21+; CALL (row) {} form from 5.23). Rows have distinct RelationIDs, so transactions do not collide.
+    tail = f'IN {CITATION_COUNT_WORKERS} CONCURRENT TRANSACTIONS OF {ENRICHMENT_WRITE_CHUNK} ROWS'
+    forms = [f'UNWIND $rows AS row CALL (row) {{ {body} }} {tail} RETURN sum(changed) AS updated',
+             f'UNWIND $rows AS row CALL {{ WITH row {body} }} {tail} RETURN sum(changed) AS updated']
+    form = getattr(self, '_concurrent_write_form', 0)
+    fallback_cypher = f'''UNWIND $rows AS row {body.replace('RETURN CASE WHEN before <> after THEN 1 ELSE 0 END AS changed',
+                                                          'RETURN count(CASE WHEN before <> after THEN 1 END) AS updated')}'''
     updated = 0
-    for start in range(0, len(rows), update_batch_size):
-      parameters = {'rows': rows[start:start+update_batch_size], 'request_name': f'{reltype}_{start}_relprops_update'}
-      records, _ = self.run_cypher(update_cypher, parameters)
-      updated += records[0]['updated'] if records else 0
+    for start in range(0, len(rows), RELPROPS_QUERY_ROWS):
+      chunk = rows[start:start+RELPROPS_QUERY_ROWS]
+      done = False
+      while form < len(forms) and not done:
+        try:
+          records, _ = self.run_cypher(forms[form], {'rows': chunk, 'request_name': f'{reltype}_{start}_relprops_concurrent'}) # auto-commit: IN TRANSACTIONS cannot run in an explicit transaction
+          updated += records[0]['updated'] if records else 0
+          self._concurrent_write_form = form
+          done = True
+        except ClientError as e:
+          if 'SyntaxError' not in str(getattr(e, 'code', '')):
+            raise
+          form += 1
+      if not done:
+        if getattr(self, '_concurrent_write_form', 0) < len(forms):
+          print('\033[93mThis Neo4j server does not support CALL IN CONCURRENT TRANSACTIONS (needs 5.21+): writing in batches by threads\033[0m', flush=True)
+        self._concurrent_write_form = len(forms)
+        with ThreadPoolExecutor(max_workers=CITATION_COUNT_WORKERS, thread_name_prefix='RelPropWrite') as ex:
+          futures = [ex.submit(self.write, fallback_cypher, {'rows': chunk[b:b+ENRICHMENT_WRITE_CHUNK], 'request_name': f'{reltype}_{start+b}_relprops_update'})
+                     for b in range(0, len(chunk), ENRICHMENT_WRITE_CHUNK)]
+          for fut in as_completed(futures):
+            records, _ = fut.result()
+            updated += records[0]['updated'] if records else 0
       print(f'{reltype}: properties of {updated} relations updated so far out of {len(rows)} with property values in Postgres',flush=True)
     return updated
 
